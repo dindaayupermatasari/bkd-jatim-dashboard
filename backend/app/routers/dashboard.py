@@ -38,13 +38,13 @@ def dashboard_summary(db: Session = Depends(get_db)):
             (SELECT COUNT(*) FROM pppk_full) AS total_pppk_full,
             (SELECT COUNT(*) FROM pppk_pw) AS total_pppk_pw,
             (SELECT COUNT(*) FROM semua_asn) AS total_asn,
-            (SELECT COUNT(DISTINCT opd) FROM (
-                SELECT opd FROM pns WHERE opd IS NOT NULL
+            (SELECT COUNT(DISTINCT opd_induk) FROM (
+                SELECT TRIM(split_part(opd, ' - ', 1)) AS opd_induk FROM pns WHERE opd IS NOT NULL
                 UNION
-                SELECT opd FROM pppk_full WHERE opd IS NOT NULL
+                SELECT TRIM(split_part(opd, ' - ', 1)) FROM pppk_full WHERE opd IS NOT NULL
                 UNION
-                SELECT opd FROM pppk_pw WHERE opd IS NOT NULL
-            ) x) AS total_opd,
+                SELECT TRIM(split_part(opd, ' - ', 1)) FROM pppk_pw WHERE opd IS NOT NULL
+            ) x WHERE opd_induk <> '') AS total_opd,
             (SELECT ROUND(AVG(usia), 1) FROM semua_asn WHERE usia IS NOT NULL) AS avg_usia,
             (SELECT COUNT(*) FROM semua_asn
                 WHERE tanggal_bup IS NOT NULL
@@ -304,6 +304,7 @@ def dashboard_pensiun(db: Session = Depends(get_db)):
         WITH semua_asn AS (
 
             SELECT
+                'pns' AS jenis,
                 safe_to_date(tmt_bup) AS tanggal_bup
             FROM pns
             WHERE tmt_bup IS NOT NULL
@@ -311,6 +312,7 @@ def dashboard_pensiun(db: Session = Depends(get_db)):
             UNION ALL
 
             SELECT
+                'pppk_full' AS jenis,
                 safe_to_date(bup) AS tanggal_bup
             FROM pppk_full
             WHERE bup IS NOT NULL
@@ -318,6 +320,7 @@ def dashboard_pensiun(db: Session = Depends(get_db)):
             UNION ALL
 
             SELECT
+                'pppk_pw' AS jenis,
                 safe_to_date(tmt_bup) AS tanggal_bup
             FROM pppk_pw
             WHERE tmt_bup IS NOT NULL
@@ -325,7 +328,10 @@ def dashboard_pensiun(db: Session = Depends(get_db)):
 
         SELECT
             EXTRACT(YEAR FROM tanggal_bup)::int AS year,
-            COUNT(*) AS total
+            COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE jenis = 'pns') AS pns,
+            COUNT(*) FILTER (WHERE jenis = 'pppk_full') AS pppk_full,
+            COUNT(*) FILTER (WHERE jenis = 'pppk_pw') AS pppk_pw
         FROM semua_asn
         WHERE tanggal_bup IS NOT NULL
           AND EXTRACT(YEAR FROM tanggal_bup)
@@ -340,9 +346,200 @@ def dashboard_pensiun(db: Session = Depends(get_db)):
         {
             "year": str(row["year"]),
             "total": row["total"],
+            # rincian per jenis kepegawaian (total = pns + pppk_full + pppk_pw)
+            "pns": row["pns"],
+            "pppk_full": row["pppk_full"],
+            "pppk_pw": row["pppk_pw"],
         }
         for row in rows
     ]
+
+
+# ============================================================
+# 5c. SEBARAN KLASTER JABATAN + EKSPOSUR PENSIUN  (LEGACY)
+# ============================================================
+# CATATAN: tidak lagi dipakai grafik Beranda (digantikan 5d di bawah, karena
+# ranking klaster kurang memberi insight: guru selalu yang terbesar).
+# Endpoint dan key "klaster" di /api/dashboard sengaja dipertahankan supaya
+# konsumen lain (mis. /api/insights atau halaman lain) tidak rusak. Kalau
+# sudah dipastikan tidak ada yang memakai, fungsi ini dan key-nya di
+# dashboard_all() aman dihapus.
+#
+# Komposisi ASN menurut klaster jabatan (guru, kesehatan, dst.) dan berapa
+# yang pensiun 2026-2030. Klaster di luar 7 terbesar digabung ke "Lainnya".
+
+KLASTER_TOP_N = 7
+
+
+@router.get("/api/dashboard/klaster")
+def dashboard_klaster(db: Session = Depends(get_db)):
+    query = text(r"""
+        WITH semua_asn AS (
+            SELECT klaster, safe_to_date(tmt_bup) AS tanggal_bup
+            FROM pns WHERE opd IS NOT NULL
+
+            UNION ALL
+
+            SELECT klaster, safe_to_date(bup) AS tanggal_bup
+            FROM pppk_full WHERE opd IS NOT NULL
+
+            UNION ALL
+
+            SELECT klaster, safe_to_date(tmt_bup) AS tanggal_bup
+            FROM pppk_pw WHERE opd IS NOT NULL
+        )
+        SELECT
+            COALESCE(NULLIF(TRIM(klaster), ''), 'Tidak diketahui') AS klaster,
+            COUNT(*) AS total,
+            COUNT(*) FILTER (
+                WHERE tanggal_bup IS NOT NULL
+                  AND EXTRACT(YEAR FROM tanggal_bup) BETWEEN 2026 AND 2030
+            ) AS pensiun_5_tahun
+        FROM semua_asn
+        GROUP BY 1
+        ORDER BY total DESC
+    """)
+    rows = [dict(r) for r in db.execute(query).mappings().all()]
+
+    # "Tidak diketahui" tidak informatif sebagai baris sendiri -> ikut "Lainnya"
+    utama = [r for r in rows if r["klaster"] != "Tidak diketahui"][:KLASTER_TOP_N]
+    nama_utama = {r["klaster"] for r in utama}
+    sisa = [r for r in rows if r["klaster"] not in nama_utama]
+
+    hasil = [
+        {
+            "klaster": r["klaster"],
+            "total": int(r["total"]),
+            "pensiun": int(r["pensiun_5_tahun"]),
+        }
+        for r in utama
+    ]
+    if sisa:
+        hasil.append(
+            {
+                "klaster": "Lainnya",
+                "total": int(sum(r["total"] for r in sisa)),
+                "pensiun": int(sum(r["pensiun_5_tahun"] for r in sisa)),
+            }
+        )
+
+    for h in hasil:
+        h["aktif"] = h["total"] - h["pensiun"]
+        h["pct"] = round(h["pensiun"] * 100.0 / h["total"], 1) if h["total"] else 0.0
+    return hasil
+
+
+# ============================================================
+# 5d. JABATAN YANG AKAN PALING BANYAK KOSONG (PENSIUN PNS)
+# ============================================================
+# Pengganti grafik "Sebaran Klaster Jabatan". Ranking klaster hampir selalu
+# menampilkan hal yang sama (guru terbesar), sehingga kurang informatif.
+# Di sini yang dilihat adalah JABATAN spesifik (mis. Guru Ahli Madya) dengan
+# jumlah pensiun terbanyak, beserta persentase pemangku jabatan itu yang
+# ikut pensiun, jadi terlihat jabatan mana yang paling kehilangan tenaga
+# berpengalaman.
+#
+# Ruang lingkup: hanya PNS. Pensiun PPPK sangat kecil (sekitar 3-4%) dan
+# nama jabatan PPPK ditulis dengan format berbeda, sehingga menggabungkannya
+# justru mengaburkan gambaran.
+#
+# Penafsiran: angka ini = jabatan yang akan ditinggalkan pemangkunya, BUKAN
+# jumlah formasi yang otomatis dibuka atau otomatis digantikan PPPK. Formasi
+# ditetapkan lewat analisis jabatan dan analisis beban kerja (UU 20/2023).
+#
+# Jendela waktu 2026-2030 sama dengan halaman Proyeksi Pensiun.
+
+PENSIUN_TAHUN_AWAL = 2026
+PENSIUN_TAHUN_AKHIR = 2030
+JABATAN_PENSIUN_DEFAULT_LIMIT = 8
+
+
+@router.get("/api/dashboard/jabatan-pensiun")
+def dashboard_jabatan_pensiun(
+    db: Session = Depends(get_db),
+    limit: int = JABATAN_PENSIUN_DEFAULT_LIMIT,
+):
+    limit = min(max(limit, 1), 50)
+
+    query = text(r"""
+        WITH pns_jabatan AS (
+            SELECT
+                -- kunci case-insensitive supaya "KEPALA SEKSI" dan
+                -- "Kepala Seksi" dihitung sebagai satu jabatan
+                UPPER(TRIM(nama_jabatan)) AS kunci,
+                TRIM(nama_jabatan) AS jabatan,
+                COALESCE(NULLIF(TRIM(klaster), ''), 'Tidak diketahui') AS klaster,
+                safe_to_date(tmt_bup) AS tanggal_bup
+            FROM pns
+            WHERE opd IS NOT NULL
+              AND NULLIF(TRIM(nama_jabatan), '') IS NOT NULL
+        ),
+
+        per_jabatan AS (
+            SELECT
+                -- tampilkan penulisan yang paling sering dipakai
+                MODE() WITHIN GROUP (ORDER BY jabatan) AS jabatan,
+                MODE() WITHIN GROUP (ORDER BY klaster) AS klaster,
+                COUNT(*) AS total,
+                COUNT(*) FILTER (
+                    WHERE tanggal_bup IS NOT NULL
+                      AND EXTRACT(YEAR FROM tanggal_bup)
+                          BETWEEN :tahun_awal AND :tahun_akhir
+                ) AS pensiun
+            FROM pns_jabatan
+            GROUP BY kunci
+        ),
+
+        berpensiun AS (
+            SELECT
+                jabatan,
+                klaster,
+                total,
+                pensiun,
+                -- total seluruh PNS yang pensiun (semua jabatan), dihitung
+                -- sebelum LIMIT supaya bisa dipakai untuk porsi top-N
+                SUM(pensiun) OVER () AS total_pensiun
+            FROM per_jabatan
+            WHERE pensiun > 0
+        )
+
+        SELECT jabatan, klaster, total, pensiun, total_pensiun
+        FROM berpensiun
+        ORDER BY pensiun DESC, total DESC, jabatan
+        LIMIT :limit
+    """)
+
+    rows = db.execute(
+        query,
+        {
+            "tahun_awal": PENSIUN_TAHUN_AWAL,
+            "tahun_akhir": PENSIUN_TAHUN_AKHIR,
+            "limit": limit,
+        },
+    ).mappings().all()
+
+    items = [
+        {
+            "jabatan": row["jabatan"],
+            "klaster": row["klaster"],
+            "total": int(row["total"]),
+            "pensiun": int(row["pensiun"]),
+            "pct": (
+                round(row["pensiun"] * 100.0 / row["total"], 1)
+                if row["total"]
+                else 0.0
+            ),
+        }
+        for row in rows
+    ]
+
+    return {
+        "tahun_awal": PENSIUN_TAHUN_AWAL,
+        "tahun_akhir": PENSIUN_TAHUN_AKHIR,
+        "total_pensiun": int(rows[0]["total_pensiun"]) if rows else 0,
+        "top_pensiun": sum(i["pensiun"] for i in items),
+        "items": items,
+    }
 
 
 # ============================================================
@@ -436,17 +633,101 @@ def dashboard_eselon_risk(db: Session = Depends(get_db)):
         "IV": "Pengawas",
     }
 
+    # Nilai eselon di data berbentuk "IV.a", "III.b", "II.a", dst. (ada
+    # sub-tingkat), sedangkan label_map hanya mengenal "I".."IV". Ambil bagian
+    # sebelum titik supaya "IV.a" -> "IV" -> "Pengawas". Tanpa ini semua
+    # baris jatuh ke "Lainnya" (dan ikut terbawa ke insight otomatis + AI).
+    def _eselon_tingkat(nilai) -> str:
+        return str(nilai).split(".")[0].strip().upper()
+
     return [
         {
             "eselon": f"Eselon {row['eselon']}",
             "jumlah": row["jumlah"],
             "label": label_map.get(
-                str(row["eselon"]),
+                _eselon_tingkat(row["eselon"]),
                 "Lainnya",
             ),
         }
         for row in rows
     ]
+
+
+# ============================================================
+# 6b. OPD DENGAN PERSENTASE PENSIUN TERTINGGI (3 TAHUN)
+# ============================================================
+# Dinas Pendidikan (guru) mendominasi jumlah absolut pegawai, sehingga
+# ranking jumlah tidak informatif. Endpoint ini meranking OPD induk
+# berdasarkan PROPORSI pegawai yang memasuki BUP dalam 3 tahun, dengan
+# batas minimal jumlah pegawai agar OPD kecil tidak mendistorsi ranking.
+
+
+@router.get("/api/dashboard/opd-pensiun")
+def dashboard_opd_pensiun(db: Session = Depends(get_db), min_pegawai: int = 100, limit: int = 8):
+
+    query = text(r"""
+        WITH semua_asn AS (
+
+            SELECT
+                TRIM(split_part(opd, ' - ', 1)) AS opd,
+                safe_to_date(tmt_bup) AS tanggal_bup
+            FROM pns
+            WHERE opd IS NOT NULL
+
+            UNION ALL
+
+            SELECT
+                TRIM(split_part(opd, ' - ', 1)) AS opd,
+                safe_to_date(bup) AS tanggal_bup
+            FROM pppk_full
+            WHERE opd IS NOT NULL
+
+            UNION ALL
+
+            SELECT
+                TRIM(split_part(opd, ' - ', 1)) AS opd,
+                safe_to_date(tmt_bup) AS tanggal_bup
+            FROM pppk_pw
+            WHERE opd IS NOT NULL
+        )
+
+        SELECT
+            opd,
+            COUNT(*) AS total,
+            COUNT(*) FILTER (
+                WHERE tanggal_bup IS NOT NULL
+                  AND tanggal_bup BETWEEN :ref_date AND :ref_date + INTERVAL '3 years'
+            ) AS pensiun_3_tahun,
+            ROUND(
+                COUNT(*) FILTER (
+                    WHERE tanggal_bup IS NOT NULL
+                      AND tanggal_bup BETWEEN :ref_date AND :ref_date + INTERVAL '3 years'
+                ) * 100.0 / NULLIF(COUNT(*), 0),
+                1
+            ) AS pct_pensiun
+        FROM semua_asn
+        WHERE opd <> ''
+        GROUP BY opd
+        HAVING COUNT(*) >= :min_pegawai
+        ORDER BY pct_pensiun DESC, pensiun_3_tahun DESC
+        LIMIT :limit
+    """)
+
+    rows = db.execute(
+        query,
+        {"ref_date": REFERENCE_DATE, "min_pegawai": min_pegawai, "limit": limit},
+    ).mappings().all()
+
+    return [
+        {
+            "opd": row["opd"],
+            "total": row["total"],
+            "pensiun3Tahun": row["pensiun_3_tahun"],
+            "pctPensiun": float(row["pct_pensiun"] or 0),
+        }
+        for row in rows
+    ]
+
 
 
 # ============================================================
@@ -675,6 +956,9 @@ def dashboard_all(db: Session = Depends(get_db)):
         "pensiun": dashboard_pensiun(db),
         "pensiun_bup": dashboard_pensiun_bup(status=None, db=db),
         "top_opd": dashboard_top_opd(db),
+        "opd_pensiun": dashboard_opd_pensiun(db),
+        "klaster": dashboard_klaster(db),  # legacy, lihat catatan 5c
+        "jabatan_pensiun": dashboard_jabatan_pensiun(db),
         "eselon_risk": dashboard_eselon_risk(db),
         "opd_risk": dashboard_opd_risk(db),
     }

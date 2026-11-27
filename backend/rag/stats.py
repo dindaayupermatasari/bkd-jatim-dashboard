@@ -26,8 +26,44 @@ metric "ratio" menghasilkan, per kelompok:
 """
 import difflib
 import os
+from datetime import date
 
 from sqlalchemy import create_engine, text
+
+try:  # tanggal acuan yang sama dengan halaman Perbandingan OPD (app/config.py)
+    from app.config import REFERENCE_DATE
+except ImportError:  # modul dipakai di luar paket app (mis. skrip tes)
+    REFERENCE_DATE = date(2026, 8, 31)
+
+
+def _bulan_awal_proyeksi() -> date:
+    """Hari pertama bulan data. Sama dengan jendela di dashboard Proyeksi Pensiun (BUP):
+    env PENSIUN_BUP_BULAN_AWAL (YYYY-MM) bila diisi, kalau tidak bulan dari REFERENCE_DATE."""
+    env = os.getenv("PENSIUN_BUP_BULAN_AWAL", "").strip()
+    if env:
+        tahun, bulan = env.split("-")
+        return date(int(tahun), int(bulan), 1)
+    return REFERENCE_DATE.replace(day=1)
+
+
+PROYEKSI_MULAI = _bulan_awal_proyeksi()
+MAX_PERIODE = 10
+_NAMA_BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+
+def _add_months(d: date, n: int) -> date:
+    tahun, bulan0 = divmod(d.year * 12 + d.month - 1 + n, 12)
+    return date(tahun, bulan0 + 1, 1)
+
+
+def _bulan_label(d: date) -> str:
+    return f"{_NAMA_BULAN[d.month - 1]} {d.year}"
+
+
+def periode_label(n: int) -> str:
+    """Periode ke-n (1-based, tiap periode 12 bulan dari PROYEKSI_MULAI), mis. 'Agu 2026 – Jul 2027'."""
+    awal = _add_months(PROYEKSI_MULAI, 12 * (n - 1))
+    return f"{_bulan_label(awal)} – {_bulan_label(_add_months(awal, 11))}"
 
 VIEW = "pegawai_all"
 
@@ -35,8 +71,23 @@ CATEGORICAL = ["sumber", "status_kepegawaian", "jenis_kelamin", "agama", "pendid
                "klaster", "pangkat", "gol", "jenis_jabatan", "eselon", "opd_induk"]
 FREE_TEXT = ["nama_jabatan", "opd_unit"]
 NUMERIC = ["usia", "tahun_bup", "masa_kerja"]
-FILTERABLE = CATEGORICAL + FREE_TEXT + NUMERIC
-GROUPABLE = CATEGORICAL + ["nama_jabatan"] + NUMERIC
+# Kolom semu: pensiun dalam N bulan ke depan dihitung dari REFERENCE_DATE, bukan per tahun
+# kalender. Rumusnya disamakan dengan halaman Perbandingan OPD:
+#   lte N        -> tmt_bup antara REFERENCE_DATE dan REFERENCE_DATE + N bulan
+#   between [a,b]-> tmt_bup > REFERENCE_DATE + a bulan dan <= REFERENCE_DATE + b bulan
+BUP_BULAN = "bup_bulan"
+# Kolom semu: pensiun per PERIODE 12 bulan dari PROYEKSI_MULAI (bulan data), bukan tahun kalender.
+# Definisi yang sama dengan dashboard Proyeksi Pensiun (BUP). "5 tahun ke depan" = periode 1..5
+# (mis. Agu 2026 - Jul 2031). Bisa untuk filter (lte | eq | between, 1-based) dan group_by.
+#   group_by bup_periode WAJIB disertai filter bup_periode supaya jendelanya jelas.
+BUP_PERIODE = "bup_periode"
+FILTERABLE = CATEGORICAL + FREE_TEXT + NUMERIC + [BUP_BULAN, BUP_PERIODE]
+GROUPABLE = CATEGORICAL + ["nama_jabatan"] + NUMERIC + [BUP_PERIODE]
+_MULAI_IDX = PROYEKSI_MULAI.year * 12 + PROYEKSI_MULAI.month - 1
+# nomor periode (1-based) dari tmt_bup; floor supaya tanggal sebelum bulan data tidak jatuh ke periode 1
+_PERIODE_EXPR = (f"(cast(floor((cast(extract(year from tmt_bup) as int) * 12 "
+                 f"+ cast(extract(month from tmt_bup) as int) - 1 - {_MULAI_IDX}) / 12.0) as int) + 1)")
+_BUP_FILTER_COLS = {BUP_PERIODE, BUP_BULAN, "tahun_bup"}
 
 METRICS = {"count", "avg", "min", "max", "ratio"}
 OPS_TEXT = {"eq", "in", "contains"}
@@ -64,8 +115,21 @@ LABEL = {
     "opd_unit": "unit kerja",
     "usia": "usia",
     "tahun_bup": "tahun pensiun",
+    "bup_periode": "periode pensiun (12 bulan)",
     "masa_kerja": "masa kerja",
 }
+
+
+# Nilai kode di data -> teks yang dibaca LLM. Tanpa ini, konteks memuat "jenis kelamin = P" dan model
+# kecil bisa salah membacanya (mis. menyebut 19.180 PNS "P" sebagai laki-laki lalu menolak menjawab).
+VALUE_LABEL = {
+    "jenis_kelamin": {"L": "laki-laki", "P": "perempuan"},
+}
+
+
+def show_value(col: str, v):
+    """Teks yang ditampilkan untuk nilai `v` di kolom `col` (nilai tanpa label dikembalikan apa adanya)."""
+    return VALUE_LABEL.get(col, {}).get(str(v), v)
 
 
 class StatsError(ValueError):
@@ -161,7 +225,49 @@ def _build_filters(filters, cat: dict, prefix: str) -> tuple[list[str], dict, li
             raise StatsError(f"Kolom filter '{col}' tidak diizinkan. Pilihan: {FILTERABLE}.")
         label = LABEL.get(col, col)
         p = f"{prefix}{i}"
-        if col in NUMERIC:
+        if col == BUP_BULAN:
+            tgl = REFERENCE_DATE.strftime("%d-%m-%Y")
+            if op == "lte":
+                n = _num(val, col)
+                if n < 1:
+                    raise StatsError("bup_bulan harus minimal 1 bulan.")
+                where.append(f"(tmt_bup >= :{p}r and tmt_bup <= cast(:{p}r as date) + make_interval(months => :{p}b))")
+                params[f"{p}r"], params[f"{p}b"] = REFERENCE_DATE, n
+                desc.append(f"pensiun dalam {n} bulan sejak {tgl}")
+            elif op == "between":
+                if not (isinstance(val, (list, tuple)) and len(val) == 2):
+                    raise StatsError("between untuk bup_bulan butuh [bulan_awal, bulan_akhir].")
+                a, b = _num(val[0], col), _num(val[1], col)
+                if a < 0 or b <= a:
+                    raise StatsError("between untuk bup_bulan butuh 0 <= bulan_awal < bulan_akhir.")
+                lower = ">=" if a == 0 else ">"
+                where.append(f"(tmt_bup {lower} cast(:{p}r as date) + make_interval(months => :{p}a) "
+                             f"and tmt_bup <= cast(:{p}r as date) + make_interval(months => :{p}b))")
+                params[f"{p}r"], params[f"{p}a"], params[f"{p}b"] = REFERENCE_DATE, a, b
+                desc.append(f"pensiun antara bulan ke-{a} dan ke-{b} sejak {tgl}")
+            else:
+                raise StatsError("Operator untuk bup_bulan harus lte atau between.")
+        elif col == BUP_PERIODE:
+            if op == "lte":
+                a, b = 1, _num(val, col)
+            elif op == "eq":
+                a = b = _num(val, col)
+            elif op == "between":
+                if not (isinstance(val, (list, tuple)) and len(val) == 2):
+                    raise StatsError("between untuk bup_periode butuh [periode_awal, periode_akhir].")
+                a, b = _num(val[0], col), _num(val[1], col)
+            else:
+                raise StatsError("Operator untuk bup_periode harus lte, eq, atau between.")
+            if not (1 <= a <= b <= MAX_PERIODE):
+                raise StatsError(
+                    f"bup_periode harus antara 1 dan {MAX_PERIODE} (1 periode = 12 bulan; 5 tahun = lte 5), "
+                    "dan periode awal tidak boleh melebihi periode akhir.")
+            where.append(f"(tmt_bup >= :{p}a and tmt_bup < :{p}b)")
+            params[f"{p}a"] = _add_months(PROYEKSI_MULAI, 12 * (a - 1))
+            params[f"{p}b"] = _add_months(PROYEKSI_MULAI, 12 * b)
+            rentang = f"{periode_label(a).split(' – ')[0]} – {periode_label(b).split(' – ')[1]}"
+            desc.append(f"pensiun pada {rentang} ({b - a + 1} periode 12 bulan sejak bulan data)")
+        elif col in NUMERIC:
             if op not in OPS_NUM:
                 raise StatsError(f"Operator untuk {col} harus salah satu dari {sorted(OPS_NUM)}.")
             if op == "between":
@@ -207,7 +313,7 @@ def _build_filters(filters, cat: dict, prefix: str) -> tuple[list[str], dict, li
                 names = [f"{p}_{k}" for k in range(len(vals))]
                 where.append(f"{col} in ({', '.join(':' + n for n in names)})")
                 params.update(dict(zip(names, vals)))
-            desc.append(f"{label} = {' / '.join(vals)}")
+            desc.append(f"{label} = {' / '.join(str(show_value(col, v)) for v in vals)}")
     return where, params, desc
 
 
@@ -227,6 +333,10 @@ def build_query(spec: dict, cat: dict) -> dict:
             raise StatsError(f"Kolom group_by '{g}' tidak diizinkan. Pilihan: {GROUPABLE}.")
 
     filters = spec.get("filters")
+    if BUP_PERIODE in group_by and not any(
+            isinstance(f, dict) and f.get("column") == BUP_PERIODE for f in (filters or [])):
+        raise StatsError("group_by bup_periode wajib disertai filter bup_periode, "
+                         "mis. {\"column\":\"bup_periode\",\"op\":\"lte\",\"value\":5} untuk 5 tahun.")
     where, params, filt_desc = _build_filters(filters, cat, "p")
     base_params = dict(params)  # parameter tanpa pembilang, untuk kueri total
     limit = _limit(spec)
@@ -236,7 +346,7 @@ def build_query(spec: dict, cat: dict) -> dict:
         select_metric = "count(*) as nilai"
         metric_desc = "Jumlah pegawai"
         used = group_by + [f.get("column") for f in (filters or []) if isinstance(f, dict)]
-        if "tahun_bup" in used:
+        if "tahun_bup" in used or BUP_BULAN in used or BUP_PERIODE in used:
             metric_desc = "Jumlah pegawai yang mencapai batas usia pensiun"
     elif metric == "ratio":
         num_filters = spec.get("numerator_filters")
@@ -266,17 +376,20 @@ def build_query(spec: dict, cat: dict) -> dict:
         metric_desc = ({"avg": "Rata-rata", "min": "Nilai terkecil", "max": "Nilai terbesar"}[metric]
                        + f" {LABEL.get(mcol, mcol)}")
 
-    order = spec.get("order") or ("group_asc" if group_by and all(g in NUMERIC for g in group_by)
+    order = spec.get("order") or ("group_asc" if group_by and (BUP_PERIODE in group_by
+                                                               or all(g in NUMERIC for g in group_by))
                                   else "metric_desc")
     if order not in ORDERS:
         raise StatsError("order harus metric_desc, metric_asc, atau group_asc.")
 
     where_sql = (" where " + " and ".join(where)) if where else ""
-    sql = f"select {', '.join(group_by + [select_metric])} from {VIEW}{where_sql}"
+    sel_cols = [f"{_PERIODE_EXPR} as {BUP_PERIODE}" if g == BUP_PERIODE else g for g in group_by]
+    sql = f"select {', '.join(sel_cols + [select_metric])} from {VIEW}{where_sql}"
     group_sql = ""
     if group_by:
-        gb = ", ".join(group_by)
-        group_sql = f" group by {gb}{having}"
+        gb = ", ".join(group_by)  # nama kolom/alias, dipakai untuk order by
+        gb_expr = ", ".join(_PERIODE_EXPR if g == BUP_PERIODE else g for g in group_by)
+        group_sql = f" group by {gb_expr}{having}"
         if order == "group_asc":
             order_sql = f" order by {gb}"
         else:
@@ -286,6 +399,18 @@ def build_query(spec: dict, cat: dict) -> dict:
     else:
         order = None
 
+    note = None
+    if metric == "count" and any(isinstance(f, dict) and f.get("column") == BUP_PERIODE
+                                 for f in (filters or [])):
+        populasi = [f for f in filters if not (isinstance(f, dict) and f.get("column") in _BUP_FILTER_COLS)]
+        nwhere, nparams, _ = _build_filters(populasi, cat, "q")
+        nwhere_sql = (" where " + " and ".join(nwhere)) if nwhere else ""
+        note = {
+            "sql": ("select count(*) filter (where tmt_bup is null) as tanpa_bup, "
+                    f"count(*) filter (where tmt_bup < :mulai) as sebelum from {VIEW}{nwhere_sql}"),
+            "params": {**nparams, "mulai": PROYEKSI_MULAI},
+        }
+
     desc = metric_desc
     if group_by:
         desc += ", dikelompokkan menurut " + ", ".join(LABEL.get(g, g) for g in group_by)
@@ -294,7 +419,7 @@ def build_query(spec: dict, cat: dict) -> dict:
 
     return {
         "sql": sql, "params": params, "base_params": base_params, "desc": desc,
-        "limit": limit, "order": order, "metric": metric, "group_by": group_by,
+        "limit": limit, "order": order, "metric": metric, "group_by": group_by, "note": note,
         "grand_sql": f"select count(*) from {VIEW}{where_sql}",
         "groups_sql": f"select count(*) from (select 1 from {VIEW}{where_sql}{group_sql}) t",
     }
@@ -320,6 +445,10 @@ def run_query(spec: dict, engine=None) -> dict:
             for c, v in zip(cols, r):
                 if v is None:
                     v = UNKNOWN
+                elif c == BUP_PERIODE:
+                    v = periode_label(int(v))
+                elif c in VALUE_LABEL:
+                    v = show_value(c, v)
                 elif c in ("jumlah", "total"):
                     v = int(v)
                 elif c == "nilai" and not isinstance(v, int):
@@ -336,6 +465,13 @@ def run_query(spec: dict, engine=None) -> dict:
         if truncated:
             total_groups = int(con.execute(text(q["groups_sql"]), q["base_params"]).scalar() or 0)
 
+        catatan_bup = None
+        if q["note"]:
+            n = con.execute(text(q["note"]["sql"]), q["note"]["params"]).one()
+            catatan_bup = {"tanpa_bup": int(n[0] or 0), "sebelum_periode": int(n[1] or 0),
+                           "mulai": _bulan_label(PROYEKSI_MULAI)}
+
     return {"description": q["desc"], "sql": q["sql"], "params": q["params"], "columns": cols,
             "rows": rows, "truncated": truncated, "total": total, "total_groups": total_groups,
-            "order": q["order"], "limit": limit, "metric": q["metric"], "group_by": group_by}
+            "order": q["order"], "limit": limit, "metric": q["metric"], "group_by": group_by,
+            "catatan_bup": catatan_bup}

@@ -1,6 +1,8 @@
 import hashlib
 import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -10,25 +12,53 @@ from groq import Groq
 
 from app.database import get_db
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
 
-AI_INSIGHT = os.getenv("AI_INSIGHT")
+# strip(): buang spasi/newline/tanda kutip yang sering ikut tersalin ke .env
+AI_INSIGHT = (os.getenv("AI_INSIGHT") or "").strip().strip("\"'").strip() or None
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 groq_client = Groq(api_key=AI_INSIGHT) if AI_INSIGHT else None
+# Log key yang terbaca (disamarkan) untuk memastikan key baru yang terpakai.
+logger.info(
+    "AI_INSIGHT terbaca: %s (panjang %d)",
+    f"{AI_INSIGHT[:4]}...{AI_INSIGHT[-4:]}" if AI_INSIGHT else "KOSONG",
+    len(AI_INSIGHT or ""),
+)
 
 
 def _call_llm(prompt: str) -> str:
-    """Panggil Groq dan kembalikan teks mentah balasan model."""
-    try:
-        response = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            temperature=0.4,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Gagal menghubungi Groq: {str(e)}")
-    return (response.choices[0].message.content or "").strip()
+    """Panggil Groq dan kembalikan teks mentah balasan model.
+
+    Dicoba sampai 3 kali dengan jeda bertahap (2 dtk, 5 dtk) karena kegagalan
+    paling umum adalah rate limit (429) / overload sesaat. Alasan kegagalan
+    terakhir dicatat ke log server dan diteruskan ke frontend lewat
+    "stale_reason" supaya penyebabnya terlihat.
+    """
+    last_error = None
+    for attempt, delay in enumerate((0, 2, 5), start=1):
+        if delay:
+            time.sleep(delay)
+        try:
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+                temperature=0.4,
+            )
+            return (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            last_error = e
+            logger.warning("Groq gagal (percobaan %d/3): %s", attempt, e)
+            # 401/403 = API key salah/dicabut. Diulang pun hasilnya sama.
+            if getattr(e, "status_code", None) in (401, 403):
+                raise HTTPException(
+                    status_code=502,
+                    detail="API key Groq ditolak (401). Periksa AI_INSIGHT di .env, "
+                           "buat key baru di console.groq.com, lalu restart backend.",
+                )
+    raise HTTPException(status_code=502, detail=f"Gagal menghubungi Groq: {last_error}")
 
 
 # ============================================================
@@ -76,14 +106,27 @@ def _build_context(db: Session) -> dict:
         "proyeksi_pensiun_per_tahun": data["pensiun"],
         "top_opd": data["top_opd"],
         "risiko_kekosongan_eselon": data["eselon_risk"],
+        # Grafik "Jabatan yang Akan Paling Banyak Kosong (Pensiun PNS 2026-2030)".
+        # Isi: tahun_awal/tahun_akhir, total_pensiun (seluruh PNS yang pensiun
+        # pada rentang itu), top_pensiun (jumlah pensiun pada jabatan yang
+        # ditampilkan), dan items: per jabatan ada klaster, total pemangku,
+        # pensiun, serta pct (persentase pemangku JABATAN ITU yang pensiun).
+        # Cakupannya hanya PNS. Menggantikan "sebaran_klaster_jabatan"
+        # (ranking klaster hanya mengulang fakta bahwa guru terbesar).
+        "jabatan_akan_kosong_pns": data["jabatan_pensiun"],
         # opd_risk bisa puluhan baris; 10 teratas (risiko tertinggi)
         # sudah cukup mewakili tanpa membuat prompt kebesaran.
         "opd_risiko_tertinggi": data["opd_risk"][:10],
     }
 
 
+# Naikkan nilai ini tiap prompt/format insight diubah, supaya cache lama
+# otomatis dianggap kedaluwarsa dan insight digenerate ulang.
+PROMPT_VERSION = "3"  # v3: sebaran klaster diganti jabatan yang akan kosong (PNS)
+
+
 def _fingerprint(context: dict) -> str:
-    raw = json.dumps(context, sort_keys=True, default=str)
+    raw = PROMPT_VERSION + json.dumps(context, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -156,12 +199,12 @@ def _build_pensiun_context(status: str | None, db: Session) -> dict:
         # jadi biasanya sudah cukup ringkas untuk dikirim seluruhnya. Tetap
         # dibatasi 15 baris teratas untuk jaga-jaga.
         "opd_breakdown": data["opd_breakdown"][:15],
-        "cabang_breakdown": data["cabang_breakdown"],
         # Dua ranking terpisah (volume vs persentase) supaya AI bisa
         # menyebut eksplisit kalau OPD volume terbesar belum tentu OPD
         # paling berisiko secara persentase, dan sebaliknya.
         "opd_top_volume": data["opd_top_volume"],
         "opd_top_persen": data["opd_top_persen"],
+        "total_asn_jatim": data.get("total_asn_jatim"),
     }
 
 
@@ -172,9 +215,9 @@ def _generate_pensiun_insights(context: dict, status: str | None) -> dict:
 konten untuk kartu "Rekomendasi & Insight Utama" di halaman "Proyeksi Pensiun (BUP)"
 dashboard ASN. Data di bawah ini sudah difilter untuk status kepegawaian: {status_label}.
 Berikut datanya dalam format JSON — KPI ringkas, lonjakan tahun-ke-tahun terbesar,
-tabel breakdown OPD paling genting (diurutkan berdasarkan persentase pegawai yang
-pensiun terhadap total pegawai OPD tersebut, bukan volume), sebaran cabang/wilayah
-untuk OPD teratas (kalau ada), serta dua ranking terpisah OPD berdasarkan volume
+tabel breakdown OPD paling genting (diurutkan berdasarkan persentase_opd, yaitu
+jumlah pegawai OPD yang pensiun 5 tahun ke depan dibagi total ASN SELURUH Jawa Timur
+("total_asn_jatim"), BUKAN dibagi pegawai OPD itu sendiri), serta dua ranking terpisah OPD berdasarkan volume
 absolut dan berdasarkan persentase:
 
 {json.dumps(context, ensure_ascii=False, default=str)}
@@ -191,14 +234,12 @@ Aturan penulisan untuk semua teks:
 - Bahasa Indonesia formal, kalimat utuh dan jelas — bukan sekadar menyebut ulang angka mentah.
 - Angka ribuan pakai format Indonesia (titik sebagai pemisah, contoh: 7.584).
 - Sebut nama OPD secara eksplisit dari data "opd_breakdown", jangan generik ("beberapa OPD").
-- Kalau "opd_top_volume" dan "opd_top_persen" menunjukkan OPD nomor satu yang berbeda,
-  jelaskan eksplisit bedanya (OPD terbanyak secara jumlah orang vs OPD paling genting
-  secara persentase dari kekuatan pegawainya sendiri) — jangan campur dua angka ini
-  tanpa keterangan cakupan, supaya tidak terlihat kontradiksi dengan KPI di halaman.
+- "persen_opd" adalah kontribusi OPD terhadap total ASN Jawa Timur (bukan persentase
+  dari pegawai OPD itu sendiri). Selalu sebut cakupannya ("dari total ASN Jawa Timur")
+  dan jangan menyebut OPD "kehilangan sekian persen pegawainya".
+- Urgensi: >=5% total ASN Jatim = Kritis, 2-5% = Waspada, <2% = Aman.
 - Kalau "lonjakan" ada dan pct-nya besar, sebutkan sebagai sinyal yang perlu diverifikasi
   (pola demografis klaster usia vs kemungkinan anomali data), bukan fakta pasti.
-- Kalau "cabang_breakdown" ada, sebutkan cabang/wilayah dengan jumlah tertinggi sebagai
-  prioritas alokasi formasi, bukan dipukul rata se-provinsi.
 - "insights" maksimal 2 kalimat masing-masing, setiap insight fokus pada satu temuan berbeda
   (jangan mengulang angka yang sama di insight lain), dan utamakan yang actionable bagi BKD.
 - Jangan pakai tanda pisah "–"/"—" untuk menyambung anak kalimat (mis. "...ke depan — perlu...").
@@ -254,7 +295,8 @@ def _generate_insights(context: dict) -> dict:
 konten untuk kartu "Rekomendasi & Insight Utama" di dashboard ASN. Berikut seluruh
 data dashboard terbaru per Agustus 2026 — ringkasan, status kepegawaian, komposisi
 generasi (total maupun per status kepegawaian), proyeksi pensiun, sebaran per OPD,
-dan risiko kekosongan jabatan struktural — dalam format JSON:
+jabatan PNS yang akan paling banyak kosong karena pensiun, dan risiko kekosongan jabatan
+struktural — dalam format JSON:
 
 {json.dumps(context, ensure_ascii=False, default=str)}
 
@@ -263,12 +305,29 @@ Tulis dua bagian:
 1. "headline": satu paragraf pendek (2-4 kalimat) berisi rekomendasi utama —
    OPD atau jabatan dengan risiko regenerasi tertinggi dan langkah prioritas
    yang disarankan.
-2. "insights": 3-5 insight tentang risiko regenerasi, gelombang pensiun, dan
-   kekosongan jabatan struktural.
+2. "insights": 3-5 insight tentang risiko regenerasi, gelombang pensiun, jabatan
+   yang akan paling banyak kosong, dan kekosongan jabatan struktural.
 
 Aturan penulisan untuk semua teks:
 - Bahasa Indonesia formal, kalimat utuh dan jelas — bukan sekadar menyebut ulang angka mentah.
 - Angka ribuan pakai format Indonesia (titik sebagai pemisah, contoh: 7.584).
+- Wajib ada minimal satu insight yang membahas "jabatan_akan_kosong_pns". Data ini HANYA
+  mencakup PNS (bukan PPPK), jadi sebutkan eksplisit "PNS" dan jangan dicampur dengan angka
+  gabungan seluruh ASN tanpa keterangan cakupan. Bedakan dua hal: jabatan dengan jumlah
+  pensiun terbanyak ("pensiun") dan jabatan dengan porsi pensiun tertinggi terhadap
+  pemangkunya ("pct"). "pct" adalah persentase pemangku JABATAN ITU SENDIRI yang pensiun
+  pada rentang "tahun_awal" sampai "tahun_akhir", bukan persentase dari total ASN. Kalau
+  relevan, sebut juga konsentrasinya: "top_pensiun" dibanding "total_pensiun" menunjukkan
+  seberapa besar porsi pensiun yang terpusat pada sedikit jabatan. Jabatan dengan "pct"
+  50 atau lebih berarti separuh lebih pemangkunya pensiun, tenaga berpengalaman di jabatan
+  itu berisiko hilang hampir bersamaan.
+- Jangan menyatakan atau menyiratkan bahwa PNS yang pensiun otomatis digantikan oleh PPPK.
+  Kebutuhan formasi ditetapkan dari analisis jabatan dan analisis beban kerja, bukan dari
+  jumlah pensiun. Rekomendasi yang boleh: kaderisasi, alih pengetahuan (knowledge transfer),
+  dan usulan formasi berbasis analisis jabatan. Jabatan struktural tidak dapat diisi PPPK.
+- Jangan menjadikan fakta "klaster atau jabatan guru paling banyak" sebagai temuan utama;
+  itu sudah jelas bagi pembaca. Utamakan temuan yang tidak kasatmata, misalnya jabatan yang
+  porsi pensiunnya tinggi atau pensiun yang terkonsentrasi pada sedikit jabatan.
 - Jangan menyebut istilah "algoritma genetika"/"genetic algorithm" untuk skor risiko OPD — itu
   skor komposit tertimbang (kombinasi proporsi pegawai senior dan rata-rata usia), sebut saja
   "skor komposit risiko regenerasi".
@@ -278,6 +337,9 @@ Aturan penulisan untuk semua teks:
   supaya tidak terlihat kontradiksi dengan grafik lain di halaman yang cakupannya beda.
 - "insights" maksimal 2 kalimat masing-masing, setiap insight fokus pada satu temuan berbeda
   (jangan mengulang angka yang sama di insight lain), dan utamakan yang actionable bagi BKD.
+- Tandai informasi terpenting (nama OPD/klaster/jabatan dan angka kuncinya) dengan **dua bintang**,
+  contoh: "**JF GURU** memiliki **7.584 pegawai** yang pensiun". Maksimal 2 sampai 3 penanda per
+  teks, jangan tandai seluruh kalimat. Jangan pakai format markdown lain.
 - Jangan pakai tanda pisah "–"/"—" untuk menyambung anak kalimat (mis. "...ke depan — perlu...").
   Gunakan kata sambung biasa (sehingga, yang, namun, karena, dst.) atau koma supaya kalimatnya
   mengalir sebagai satu kalimat utuh, bukan potongan-potongan yang disambung tanda baca.

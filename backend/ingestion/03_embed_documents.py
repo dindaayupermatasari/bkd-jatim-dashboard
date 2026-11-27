@@ -7,6 +7,13 @@ langsung disimpan sehingga bisa dilanjutkan kalau terputus (mis. kena batas kuot
     python ingestion/03_embed_documents.py --dry-run   # cek file saja, tanpa API/DB
     python ingestion/03_embed_documents.py             # embed + simpan
     python ingestion/03_embed_documents.py --prune     # hapus juga dokumen yang sudah tidak ada di file
+
+Beberapa file bisa di-embed bergantian ke tabel yang sama:
+    python ingestion/03_embed_documents.py --docs data/peraturan.jsonl
+    python ingestion/03_embed_documents.py --docs data/panduan.jsonl
+
+--prune hanya menghapus dokumen yang `type`-nya sama dengan type di file yang sedang diproses,
+jadi meng-embed peraturan.jsonl dengan --prune tidak menghapus ringkasan statistik, dan sebaliknya.
 """
 import argparse
 import hashlib
@@ -87,10 +94,12 @@ def main():
             time.sleep(args.pause)
 
     if args.prune:
+        types = sorted({d["metadata"]["type"] for d in docs if d["metadata"].get("type")})
         with engine.begin() as con:
-            res = con.execute(text("delete from documents where not (key = any(:keys))"),
-                              {"keys": [d["key"] for d in docs]})
-        print(f"{res.rowcount} dokumen usang dihapus")
+            res = con.execute(
+                text("delete from documents where metadata->>'type' = any(:types) and not (key = any(:keys))"),
+                {"types": types, "keys": [d["key"] for d in docs]})
+        print(f"{res.rowcount} dokumen usang dihapus (type: {', '.join(types)})")
 
     with engine.connect() as con:
         total = con.execute(text("select count(*) from documents")).scalar()

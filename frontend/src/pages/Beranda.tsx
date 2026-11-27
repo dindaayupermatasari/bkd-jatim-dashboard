@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  BarChart as ReBarChart, Bar, PieChart, Pie, Cell,
+  BarChart as ReBarChart, Bar, LineChart, Line, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, LabelList,
 } from "recharts";
 import {
@@ -23,6 +23,16 @@ const PALETTE = {
   purple: C.purple,
   amber: C.amber,
   neutral: "#94a3b8", // slate-400, untuk kategori kecil/tidak signifikan
+};
+
+// Warna garis chart "Proyeksi Pensiun per Tahun". Warna per jenis kepegawaian
+// disamakan dengan kartu status di Beranda (PNS biru, PPPK FT teal, PPPK PW ungu);
+// garis Total memakai slate gelap supaya tidak tertukar dengan PNS.
+const PENSIUN_LINE = {
+  total:     "#334155",
+  pns:       C.blue,
+  pppk_full: C.teal,
+  pppk_pw:   C.purple,
 };
 
 // ── Konfigurasi API ────────────────────────────────────────────────────────────
@@ -53,8 +63,17 @@ interface GenerasiByStatusItem {
   Milenial: number;
   GenZ: number;
 }
-interface PensiunItem { year: string; total: number }
+interface PensiunItem { year: string; total: number; pns?: number; pppk_full?: number; pppk_pw?: number }
 interface TopOpdItem { opd: string; total: number }
+interface OpdPensiunItem { opd: string; total: number; pensiun3Tahun: number; pctPensiun: number }
+interface JabatanPensiunItem { jabatan: string; klaster: string; total: number; pensiun: number; pct: number }
+interface JabatanPensiunData {
+  tahun_awal: number;
+  tahun_akhir: number;
+  total_pensiun: number; // seluruh PNS yang pensiun pada rentang tahun (semua jabatan)
+  top_pensiun: number;   // jumlah pensiun pada jabatan-jabatan yang ditampilkan (top N)
+  items: JabatanPensiunItem[];
+}
 interface EselonRiskItem { eselon: string; jumlah: number; label: string }
 interface OpdRiskItem {
   id: number;
@@ -75,6 +94,8 @@ interface DashboardData {
   generasi_by_status: GenerasiByStatusItem[];
   pensiun: PensiunItem[];
   top_opd: TopOpdItem[];
+  opd_pensiun?: OpdPensiunItem[];
+  jabatan_pensiun?: JabatanPensiunData;
   eselon_risk: EselonRiskItem[];
   opd_risk: OpdRiskItem[];
 }
@@ -94,7 +115,7 @@ interface AiInsightsResponse {
 //    "color" dari backend) ───────────────────────────────────────────────────
 function statusColor(name: string): string {
   const n = name.toLowerCase();
-  if (n.includes("paruh")) return PALETTE.purple;
+  if (n.includes("paruh") || n.includes("pw")) return PALETTE.purple; // PPPK Paruh Waktu / "PPPK PW"
   if (n.includes("pppk")) return PALETTE.teal;
   if (n === "cpns") return PALETTE.neutral;
   return PALETTE.blue; // PNS / default
@@ -110,15 +131,13 @@ function generasiColor(name: string): string {
   }
 }
 
-// Chart peringkat satu-seri (Eselon, Top OPD): 2 warna saja — item dengan
-// urutan tertinggi diberi warna highlight (biru, warna utama palet di atas),
-// sisanya warna netral yang sama supaya tetap konsisten dengan chart lain
-// tanpa memakai amber/biru-muda yang terpisah sendiri.
-function rankBarColor(index: number): { fill: string; opacity: number } {
-  return index === 0
-    ? { fill: PALETTE.blue, opacity: 1 }
-    : { fill: PALETTE.neutral, opacity: 0.7 };
-}
+// Chart "Jabatan yang Akan Paling Banyak Kosong": batang diberi warna amber
+// ("perlu perhatian") jika separuh atau lebih pemangku jabatan itu pensiun
+// dalam 5 tahun, selain itu biru.
+const JABATAN_KRITIS_PCT = 50;
+
+// 50.8 -> "50,8" (format persen Indonesia)
+const fmtPct = (n: number): string => n.toFixed(1).replace(".", ",");
 
 // ── Generator Insight (rule-based, dari data live — tanpa panggilan AI/LLM) ────
 // Semua insight di bawah dihitung langsung dari DashboardData yang sudah
@@ -135,6 +154,16 @@ const LEVEL_STYLE: Record<InsightLevel, { mark: string; color: string }> = {
   info: { mark: "→", color: "text-blue-400" },
 };
 
+// Teks AI menandai informasi penting dengan **...**; di sini diubah jadi
+// bold putih (tanpa warna lain). Penanda yang tidak berpasangan dibuang.
+function renderBold(text: string): React.ReactNode {
+  return text.split(/\*\*(.+?)\*\*/g).map((part, i) =>
+    i % 2 === 1
+      ? <strong key={i} className="text-white font-bold">{part}</strong>
+      : part.replace(/\*\*/g, ""),
+  );
+}
+
 function buildInsights(data: DashboardData): Insight[] {
   const { summary, generasi, pensiun, eselon_risk, opd_risk } = data;
   const insights: Insight[] = [];
@@ -146,7 +175,7 @@ function buildInsights(data: DashboardData): Insight[] {
       level: pensiunPct >= 8 ? "critical" : "warning",
       text: (
         <>
-          <span className="text-white font-semibold">
+          <span className="text-white font-bold">
             {fmt(summary.akan_pensiun_3_tahun)} ASN ({pensiunPct.toFixed(1).replace(".", ",")}%)
           </span>{" "}
           akan memasuki BUP dalam 3 tahun ke depan, sehingga perencanaan rekrutmen dan alih
@@ -166,7 +195,7 @@ function buildInsights(data: DashboardData): Insight[] {
       level: "warning",
       text: (
         <>
-          <span className="text-white font-semibold">
+          <span className="text-white font-bold">
             {fmt(highestPensiunYear.total)} ASN diproyeksikan pensiun pada {highestPensiunYear.year}
           </span>{", "}
           periode dengan proyeksi pensiun tertinggi berdasarkan data saat ini.
@@ -184,7 +213,7 @@ function buildInsights(data: DashboardData): Insight[] {
       level: "critical",
       text: (
         <>
-          <span className="text-white font-semibold">
+          <span className="text-white font-bold">
             {fmt(topEselonRisk.jumlah)} pejabat {topEselonRisk.label} ({topEselonRisk.eselon})
           </span>{" "}
           mendekati BUP dalam ≤2 tahun, jabatan struktural yang tidak bisa diisi PPPK, sehingga kaderisasi
@@ -218,16 +247,70 @@ function buildInsights(data: DashboardData): Insight[] {
       level: "warning",
       text: (
         <>
-          <span className="text-white font-semibold">{tinggiRisk.length} OPD</span> berada pada kategori
+          <span className="text-white font-bold">{tinggiRisk.length} OPD</span> berada pada kategori
           risiko regenerasi "Tinggi" (skor komposit dari usia rata-rata, proporsi pegawai senior, dan
           tingkat pendidikan), termasuk{" "}
-          <span className="text-orange-300 font-semibold">
+          <span className="text-white font-bold">
             {tinggiRisk.slice(0, 3).map(o => o.nama).join(", ")}
           </span>
           . Lihat halaman Proyeksi Pensiun &amp; BUP untuk daftar lengkap dan detail per OPD.
         </>
       ),
     });
+  }
+
+  // 6) Jabatan yang akan paling banyak kosong (pensiun PNS). Berbasis jabatan
+  //    spesifik, bukan klaster, supaya terlihat jabatan mana yang kehilangan
+  //    pemangku paling banyak dan paling besar porsinya.
+  const jp = data.jabatan_pensiun;
+  const jabatanItems = jp?.items ?? [];
+  const jabatanTop = jabatanItems[0];
+  if (jp && jabatanTop && jp.total_pensiun > 0) {
+    insights.push({
+      level: jabatanTop.pct >= JABATAN_KRITIS_PCT ? "critical" : "warning",
+      text: (
+        <>
+          <span className="text-white font-bold">{jabatanTop.jabatan}</span> adalah jabatan yang paling banyak
+          ditinggalkan pemangkunya:{" "}
+          <span className="text-white font-bold">
+            {fmt(jabatanTop.pensiun)} PNS ({fmtPct(jabatanTop.pct)}% dari {fmt(jabatanTop.total)} pemangku)
+          </span>{" "}
+          memasuki BUP pada {jp.tahun_awal} sampai {jp.tahun_akhir}. Hilangnya pegawai senior di jabatan ini
+          perlu diantisipasi lewat kaderisasi dan usulan formasi yang berbasis analisis jabatan.
+        </>
+      ),
+    });
+
+    const sharePct = (jp.top_pensiun * 100) / jp.total_pensiun;
+    insights.push({
+      level: "info",
+      text: (
+        <>
+          <span className="text-white font-bold">
+            {jabatanItems.length} jabatan menyumbang {fmtPct(sharePct)}%
+          </span>{" "}
+          dari seluruh {fmt(jp.total_pensiun)} PNS yang pensiun pada {jp.tahun_awal} sampai {jp.tahun_akhir},
+          sehingga perencanaan kebutuhan cukup difokuskan pada daftar jabatan yang kecil ini terlebih dahulu.
+        </>
+      ),
+    });
+
+    const jabatanKritis = jabatanItems.filter(j => j.pct >= JABATAN_KRITIS_PCT);
+    if (jabatanKritis.length > 0) {
+      insights.push({
+        level: "warning",
+        text: (
+          <>
+            Pada{" "}
+            <span className="text-white font-bold">
+              {jabatanKritis.map(j => j.jabatan).join(", ")}
+            </span>
+            , separuh lebih pemangku jabatan akan pensiun dalam 5 tahun, sehingga tenaga berpengalaman di
+            jabatan tersebut berisiko hilang hampir bersamaan.
+          </>
+        ),
+      });
+    }
   }
 
   return insights;
@@ -249,6 +332,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
   const [aiLoading, setAiLoading] = useState(true);
   const [aiGeneratedAt, setAiGeneratedAt] = useState<string | null>(null);
   const [aiStale, setAiStale] = useState(false);
+  const [aiStaleReason, setAiStaleReason] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
   // Ref ke tiap blok visual di halaman ini, dipakai untuk "difoto" langsung
@@ -302,6 +386,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
       setAiHeadline(json.headline || null);
       setAiGeneratedAt(json.generated_at);
       setAiStale(!!json.stale);
+      setAiStaleReason(json.stale_reason || null);
     } catch (err: any) {
       setAiError(err?.message || "Tidak dapat memuat insight AI.");
     } finally {
@@ -371,7 +456,24 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
     );
   }
 
-  const { summary, status, generasi, generasi_by_status, pensiun, top_opd, eselon_risk, opd_risk } = data;
+  const { summary, status, generasi, generasi_by_status, pensiun, jabatan_pensiun, eselon_risk, opd_risk } = data;
+  const hasPensiunBreakdown = pensiun.some(d => d.pns !== undefined);
+
+  // CPNS selalu di urutan paling bawah pada chart "Komposisi Generasi per Status"
+  // (sort stabil: urutan status lain tetap seperti dari backend).
+  const generasiByStatusSorted = [...generasi_by_status].sort(
+    (a, b) => Number(a.status === "CPNS") - Number(b.status === "CPNS"),
+  );
+
+  // Ringkasan jabatan yang akan paling banyak kosong (pensiun PNS). `items`
+  // sudah terurut dari backend (pensiun terbanyak lebih dulu).
+  const jabatanItems = jabatan_pensiun?.items ?? [];
+  const jabatanTahunAwal = jabatan_pensiun?.tahun_awal ?? 2026;
+  const jabatanTahunAkhir = jabatan_pensiun?.tahun_akhir ?? 2030;
+  const jabatanTopSharePct =
+    jabatan_pensiun && jabatan_pensiun.total_pensiun > 0
+      ? (jabatan_pensiun.top_pensiun * 100) / jabatan_pensiun.total_pensiun
+      : 0;
 
   // opd_risk sudah terurut dari backend (skor risiko tertinggi lebih dulu)
   const topRiskOpd = opd_risk[0];
@@ -390,7 +492,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
   const ruleBasedInsights = buildInsights(data);
   const displayedInsights: Insight[] =
     aiInsights && aiInsights.length > 0
-      ? aiInsights.map((ins) => ({ level: ins.level, text: ins.text }))
+      ? aiInsights.map((ins) => ({ level: ins.level, text: renderBold(ins.text) }))
       : ruleBasedInsights;
 
   return (
@@ -400,37 +502,37 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
       <section ref={heroRef} className="relative rounded-2xl overflow-hidden" style={{ background: GRAD.hero }}>
         <div className="absolute inset-0 opacity-[0.06]"
           style={{ backgroundImage: "radial-gradient(circle, white 1px, transparent 1px)", backgroundSize: "24px 24px" }} />
-        <div className="relative p-8">
+        <div className="relative px-6 py-4">
           {/* Header: label kontekstual kiri, aksi ekspor kanan */}
-          <div className="flex items-center justify-between mb-6">
+          <div className="flex items-center justify-between mb-3">
             <p className="text-blue-200 text-xs font-semibold uppercase tracking-widest">Ringkasan Kepegawaian</p>
             <button
               onClick={handleExportLaporan}
               disabled={isExporting}
               data-pdf-ignore="true"
-              className="flex items-center gap-1.5 text-xs font-bold text-white bg-white/10 hover:bg-white/20 backdrop-blur-sm border border-white/20 px-3.5 py-2 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-wait"
+              className="flex items-center gap-1.5 text-[11px] font-bold text-white bg-white/10 hover:bg-white/20 backdrop-blur-sm border border-white/20 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-wait"
             >
               {isExporting ? (
-                <Loader2 size={12} className="animate-spin" />
+                <Loader2 size={11} className="animate-spin" />
               ) : (
-                <Download size={12} />
+                <Download size={11} />
               )}
               {isExporting ? "Membuat PDF..." : "Ekspor Laporan"}
             </button>
           </div>
 
-          <div className="flex items-stretch gap-6 flex-wrap">
+          <div className="flex items-stretch gap-4 flex-wrap">
             {/* Hero content — Total ASN Aktif, langsung di atas background biru */}
-            <div className="flex-[1.3] min-w-[300px] flex flex-col justify-between">
+            <div className="flex-[1.3] min-w-[260px] flex flex-col justify-between">
               <div>
-                <p className="text-blue-300 text-xs font-bold uppercase tracking-widest mb-3">Total ASN Aktif</p>
-                <p className="font-black text-white leading-none mb-3"
-                  style={{ fontSize: "clamp(44px,6vw,64px)", fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums" }}>
+                <p className="text-blue-300 text-xs font-bold uppercase tracking-widest mb-1">Total ASN Aktif</p>
+                <p className="font-black text-white leading-none mb-1.5"
+                  style={{ fontSize: "clamp(32px,4vw,44px)", fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums" }}>
                   {fmt(summary.total_asn)}
                 </p>
-                <p className="text-blue-100 text-sm">Pegawai terdaftar di {summary.total_opd} OPD Provinsi Jawa Timur</p>
+                <p className="text-blue-100 text-xs">Pegawai terdaftar di {summary.total_opd} OPD Provinsi Jawa Timur</p>
               </div>
-              <div className="mt-5 inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm font-semibold text-white border border-white/20 w-fit"
+              <div className="mt-3 inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold text-white border border-white/20 w-fit"
                 style={{ background: "rgba(249,115,22,0.25)", backdropFilter: "blur(8px)" }}>
                 <span className="w-2 h-2 rounded-full bg-orange-400 flex-shrink-0 animate-pulse" />
                 {fmt(summary.akan_pensiun_3_tahun)} pegawai akan memasuki BUP dalam 3 tahun ke depan
@@ -441,22 +543,22 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                 Proporsi ditunjukkan lewat bar tipis di bawah angka (bukan badge
                 mengambang), supaya lebar kartu terisi dan persentasenya kebaca
                 langsung sebagai bagian dari total, bukan angka lepas. */}
-            <div className="flex-[2] min-w-[420px] grid grid-cols-2 gap-4">
+            <div className="flex-[2] min-w-[380px] grid grid-cols-2 gap-2.5">
               {[
                 { label: "PNS", icon: Users, val: fmt(summary.pns.total), total: summary.total_asn, pct: summary.pns.pct, color: C.blue },
                 { label: "PPPK Penuh Waktu", icon: Briefcase, val: fmt(summary.pppk_full.total), total: summary.total_asn, pct: summary.pppk_full.pct, color: C.teal },
                 { label: "PPPK Paruh Waktu", icon: Clock, val: fmt(summary.pppk_pw.total), total: summary.total_asn, pct: summary.pppk_pw.pct, color: C.purple },
               ].map(({ label, icon: Icon, val, total, pct, color }) => (
-                <div key={label} className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-5 py-4">
-                  <div className="flex items-center gap-1.5 mb-2">
-                    <Icon size={12} className="text-blue-300 flex-shrink-0" />
-                    <p className="text-blue-200 text-xs font-semibold uppercase tracking-wide truncate">{label}</p>
+                <div key={label} className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-3.5 py-2.5">
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <Icon size={11} className="text-blue-300 flex-shrink-0" />
+                    <p className="text-blue-200 text-[11px] font-semibold uppercase tracking-wide truncate">{label}</p>
                   </div>
-                  <p className="text-white font-black text-2xl leading-none" style={{ fontFamily: "var(--font-display)" }}>{val}</p>
-                  <div className="mt-3 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <p className="text-white font-black text-xl leading-none" style={{ fontFamily: "var(--font-display)" }}>{val}</p>
+                  <div className="mt-2 h-1 rounded-full bg-white/10 overflow-hidden">
                     <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: color }} />
                   </div>
-                  <p className="text-blue-300 text-[11px] mt-1.5">
+                  <p className="text-blue-300 text-[10px] mt-1">
                     {val} dari {fmt(total)} ASN <span className="font-bold text-white/90">({`${pct}`.replace(".", ",")}%)</span>
                   </p>
                 </div>
@@ -469,19 +571,19 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                 const usiaMin = 25, usiaBup = 60;
                 const posPct = Math.min(100, Math.max(0, ((summary.avg_usia - usiaMin) / (usiaBup - usiaMin)) * 100));
                 return (
-                  <div className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-5 py-4">
-                    <div className="flex items-center gap-1.5 mb-2">
-                      <Hourglass size={12} className="text-blue-300 flex-shrink-0" />
-                      <p className="text-blue-200 text-xs font-semibold uppercase tracking-wide truncate">Rata-rata Usia ASN</p>
+                  <div className="bg-white/10 backdrop-blur-sm border border-white/15 rounded-xl px-3.5 py-2.5">
+                    <div className="flex items-center gap-1.5 mb-1">
+                      <Hourglass size={11} className="text-blue-300 flex-shrink-0" />
+                      <p className="text-blue-200 text-[11px] font-semibold uppercase tracking-wide truncate">Rata-rata Usia ASN</p>
                     </div>
-                    <p className="text-white font-black text-2xl leading-none" style={{ fontFamily: "var(--font-display)" }}>
+                    <p className="text-white font-black text-xl leading-none" style={{ fontFamily: "var(--font-display)" }}>
                       {`${summary.avg_usia}`.replace(".", ",")} thn
                     </p>
-                    <div className="mt-3 relative h-1.5 rounded-full bg-white/10 overflow-hidden">
-                      <div className="absolute top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full border-2 border-slate-900"
-                        style={{ left: `calc(${posPct}% - 5px)`, backgroundColor: C.coral }} />
+                    <div className="mt-2 relative h-1 rounded-full bg-white/10 overflow-hidden">
+                      <div className="absolute top-1/2 -translate-y-1/2 w-2 h-2 rounded-full border-2 border-slate-900"
+                        style={{ left: `calc(${posPct}% - 4px)`, backgroundColor: C.coral }} />
                     </div>
-                    <p className="text-blue-300 text-[11px] mt-1.5">
+                    <p className="text-blue-300 text-[10px] mt-1">
                       Posisi antara {usiaMin} thn dan BUP {usiaBup} thn
                     </p>
                   </div>
@@ -493,9 +595,8 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
       </section>
 
       {/* ── KOMPOSISI & DISTRIBUSI GENERASI ── */}
-      <div className="flex items-center justify-between px-1">
+      <div className="flex items-center justify-between px-1 [&>*]:!mb-0">
         <SectionTitle>Komposisi &amp; Distribusi Generasi</SectionTitle>
-        <span className="text-xs text-gray-400 italic">Data langsung dari database</span>
       </div>
 
       {/* Baris 1: Status Kepegawaian + Komposisi Generasi per Status */}
@@ -503,15 +604,17 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
         <Card>
           <SectionTitle>Status Kepegawaian</SectionTitle>
           <ResponsiveContainer width="100%" height={200}>
-            <ReBarChart data={status} barSize={40} margin={{ top: 16, left: -10 }}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
-              <XAxis dataKey="name" tick={{ fontSize: 9 }} axisLine={false} tickLine={false}
-                tickFormatter={v => v.replace("PPPK ","").replace("Penuh Waktu","PW").replace("Paruh Waktu","PP")} />
-              <YAxis tick={{ fontSize: 9 }} tickFormatter={v => `${(v/1000).toFixed(0)}rb`} axisLine={false} tickLine={false} />
+            <ReBarChart data={status} layout="vertical" barSize={24} margin={{ top: 8, right: 40, bottom: 4, left: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f3f4f6" />
+              <XAxis type="number" domain={[0, 'auto']} tick={{ fontSize: 9 }}
+                tickFormatter={v => v >= 1000 ? `${(v/1000).toFixed(0)}rb` : `${v}`}
+                axisLine={false} tickLine={false} />
+              <YAxis type="category" dataKey="name" tick={{ fontSize: 9 }} axisLine={false} tickLine={false} width={58}
+                tickFormatter={v => v.replace("PPPK Penuh Waktu","PPPK FT").replace("PPPK Paruh Waktu","PPPK PW")} />
               <Tooltip content={<ChartTip />} />
-              <Bar dataKey="value" name="Jumlah ASN" radius={[5, 5, 0, 0]}>
+              <Bar dataKey="value" name="Jumlah ASN" radius={[0, 5, 5, 0]}>
                 {status.map((d, i) => <Cell key={i} fill={statusColor(d.name)} />)}
-                <LabelList dataKey="pct" position="top" formatter={(v: any) => `${v}%`}
+                <LabelList dataKey="pct" position="right" formatter={(v: any) => `${v}%`}
                   style={{ fontSize: 10, fontWeight: 700, fill: "#374151" }} />
               </Bar>
             </ReBarChart>
@@ -521,7 +624,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
         <Card>
           <SectionTitle>Komposisi Generasi per Status</SectionTitle>
           <ResponsiveContainer width="100%" height={200}>
-            <ReBarChart data={generasi_by_status} layout="vertical" barSize={26} margin={{ top: 16, right: 8, bottom: 4, left: 8 }}>
+            <ReBarChart data={generasiByStatusSorted} layout="vertical" barSize={26} margin={{ top: 16, right: 8, bottom: 4, left: 8 }}>
               <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f3f4f6" />
               <Legend verticalAlign="top" align="right" iconType="circle" iconSize={8}
                 wrapperStyle={{ fontSize: 10, color: "#6b7280", top: -4 }} />
@@ -540,7 +643,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
         </Card>
       </section>
 
-      {/* Baris 2: Distribusi Generasi (donut) + Risiko Kekosongan Jabatan Struktural */}
+      {/* Baris 2: Distribusi Generasi (donut) + Proyeksi Pensiun per Tahun */}
       <section ref={row2Ref} className="grid grid-cols-2 gap-5">
         <Card>
           <SectionTitle>Distribusi Generasi (Total)</SectionTitle>
@@ -583,64 +686,135 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
         </Card>
 
         <Card>
-          <SectionTitle>
-            Top 5 Sebaran Pegawai per OPD
-          </SectionTitle>
-          <ResponsiveContainer width="100%" height={200}>
-            <ReBarChart data={top_opd.slice(0, 5)} layout="vertical" barSize={24} margin={{ top: 8, left: 0, right: 40 }}>
-              <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f3f4f6" />
-              <XAxis type="number" tick={{ fontSize: 10 }} axisLine={false} tickLine={false}
-                tickFormatter={v => v >= 1000 ? `${(v/1000).toFixed(0)}rb` : `${v}`} />
-              <YAxis type="category" dataKey="opd" tick={{ fontSize: 9.5 }} axisLine={false} tickLine={false} width={148} />
-              <Tooltip content={<ChartTip />} />
-              <Bar dataKey="total" name="Jumlah Pegawai" radius={[0, 4, 4, 0]}>
-                {top_opd.slice(0, 5).map((d, i) => {
-                  const { fill, opacity } = rankBarColor(i);
-                  return <Cell key={i} fill={fill} fillOpacity={opacity} />;
-                })}
-              </Bar>
-            </ReBarChart>
-          </ResponsiveContainer>
-        </Card>
-      </section>
-
-      {/* Baris 3: Proyeksi Pensiun per Tahun + Risiko Kekosongan Jabatan Struktural */}
-      <section ref={row3Ref} className="grid grid-cols-2 gap-5">
-        <Card>
           <div className="flex items-center justify-between mb-1">
             <SectionTitle>
               Proyeksi Pensiun per Tahun
             </SectionTitle>
             <div className="flex items-center gap-3">
-              <div className="hidden sm:flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <div className="w-2 h-2 rounded-full" style={{ backgroundColor: PALETTE.neutral, opacity: 0.7 }} />
-                  <span className="text-[10px] text-gray-500">Tahun normal</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <div className="w-2 h-2 rounded-full" style={{ backgroundColor: PALETTE.blue }} />
-                  <span className="text-[10px] text-gray-500">Puncak{highestPensiunYear ? ` (${highestPensiunYear.year})` : ""}</span>
-                </div>
-              </div>
               <button onClick={() => onNav("pensiun")} className="flex items-center gap-1 text-xs font-bold text-blue-600 hover:text-blue-800 transition-colors">
                 Detail <ArrowRight size={11} />
               </button>
             </div>
           </div>
+          {/* Legenda: Total + rincian per jenis kepegawaian (rincian hanya muncul bila backend mengirimnya) */}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mb-2">
+            {[
+              { label: "Total",             color: PENSIUN_LINE.total,     show: true },
+              { label: "PNS",               color: PENSIUN_LINE.pns,       show: hasPensiunBreakdown },
+              { label: "PPPK Penuh Waktu",  color: PENSIUN_LINE.pppk_full, show: hasPensiunBreakdown },
+              { label: "PPPK Paruh Waktu",  color: PENSIUN_LINE.pppk_pw,   show: hasPensiunBreakdown },
+            ].filter(l => l.show).map(l => (
+              <div key={l.label} className="flex items-center gap-1.5">
+                <span className="inline-block w-3 h-0.5 rounded-full" style={{ backgroundColor: l.color }} />
+                <span className="text-[10px] text-gray-500">{l.label}</span>
+              </div>
+            ))}
+            {highestPensiunYear && (
+              <div className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-full" style={{ backgroundColor: PENSIUN_LINE.total }} />
+                <span className="text-[10px] text-gray-500">Puncak ({highestPensiunYear.year})</span>
+              </div>
+            )}
+          </div>
           <ResponsiveContainer width="100%" height={200}>
-            <ReBarChart data={pensiun.slice(0, 6)} barSize={34} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+            <LineChart data={pensiun.slice(0, 6)} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" strokeOpacity={0.6} />
-              <XAxis dataKey="year" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+              <XAxis dataKey="year" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} padding={{ left: 16, right: 16 }} />
               <YAxis tick={{ fontSize: 10 }} axisLine={false} tickLine={false} />
-              <Tooltip content={<ChartTip />} />
-              <Bar dataKey="total" name="Total Pensiun" radius={[5, 5, 0, 0]}>
-                {pensiun.slice(0, 6).map((d, i) => (
-                  <Cell key={i} fill={d.year === highestPensiunYear?.year ? PALETTE.blue : PALETTE.neutral}
-                    fillOpacity={d.year === highestPensiunYear?.year ? 1 : 0.7} />
-                ))}
-              </Bar>
-            </ReBarChart>
+              <Tooltip content={<ChartTip />} cursor={{ stroke: "#cbd5e1", strokeDasharray: "3 3" }} />
+              {hasPensiunBreakdown && (
+                <>
+                  <Line type="monotone" dataKey="pns"       name="PNS"              stroke={PENSIUN_LINE.pns}       strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} />
+                  <Line type="monotone" dataKey="pppk_full" name="PPPK Penuh Waktu" stroke={PENSIUN_LINE.pppk_full} strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} />
+                  <Line type="monotone" dataKey="pppk_pw"   name="PPPK Paruh Waktu" stroke={PENSIUN_LINE.pppk_pw}   strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} />
+                </>
+              )}
+              <Line
+                type="monotone" dataKey="total" name="Total Pensiun"
+                stroke={PENSIUN_LINE.total} strokeWidth={2.5}
+                // Titik puncak diisi penuh & lebih besar; tahun lain berupa titik berongga.
+                dot={(p: any) => {
+                  const isPeak = p.payload?.year === highestPensiunYear?.year;
+                  return (
+                    <circle key={`dot-${p.index}`} cx={p.cx} cy={p.cy} r={isPeak ? 6 : 4}
+                      fill={isPeak ? PENSIUN_LINE.total : "#fff"} stroke={PENSIUN_LINE.total} strokeWidth={2} />
+                  );
+                }}
+                activeDot={{ r: 6, fill: PENSIUN_LINE.total, stroke: "#fff", strokeWidth: 2 }}
+              />
+            </LineChart>
           </ResponsiveContainer>
+        </Card>
+      </section>
+
+      {/* Baris 3: Jabatan yang Akan Paling Banyak Kosong + Risiko Kekosongan Jabatan Struktural */}
+      <section ref={row3Ref} className="grid grid-cols-2 gap-5">
+        <Card>
+          <SectionTitle>
+            Jabatan yang Akan Paling Banyak Kosong (Pensiun PNS {jabatanTahunAwal}–{jabatanTahunAkhir})
+          </SectionTitle>
+          {jabatanItems.length === 0 ? (
+            <p className="text-xs text-gray-400 py-16 text-center">
+              Data jabatan belum tersedia. Pastikan backend sudah diperbarui (GET /api/dashboard/jabatan-pensiun).
+            </p>
+          ) : (
+            <>
+              <ResponsiveContainer width="100%" height={Math.max(150, jabatanItems.length * 28 + 24)}>
+                <ReBarChart data={jabatanItems} layout="vertical" barSize={14} margin={{ top: 4, left: 0, right: 84, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f3f4f6" />
+                  <XAxis type="number" tick={{ fontSize: 9 }} axisLine={false} tickLine={false}
+                    tickFormatter={v => v >= 1000 ? `${(v / 1000).toFixed(0)}rb` : `${v}`} />
+                  <YAxis type="category" dataKey="jabatan" tick={{ fontSize: 9.5 }} axisLine={false} tickLine={false} width={150}
+                    tickFormatter={(v: string) => (v.length > 26 ? `${v.slice(0, 25)}…` : v)} />
+                  <Tooltip
+                    cursor={{ fill: "#f8fafc" }}
+                    content={({ active, payload }: any) => {
+                      if (!active || !payload?.length) return null;
+                      const d: JabatanPensiunItem = payload[0].payload;
+                      return (
+                        <div className="bg-white border border-gray-200 rounded-lg shadow-md px-3 py-2 text-xs">
+                          <p className="font-bold text-gray-800 mb-1">{d.jabatan}</p>
+                          <p className="text-gray-500 mb-1">Klaster: {d.klaster}</p>
+                          <p className="text-gray-600">Pemangku jabatan (PNS): <b>{fmt(d.total)}</b></p>
+                          <p className="text-gray-600">
+                            Pensiun {jabatanTahunAwal}–{jabatanTahunAkhir}: <b>{fmt(d.pensiun)}</b> ({fmtPct(d.pct)}%)
+                          </p>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Bar dataKey="pensiun" name={`Pensiun ${jabatanTahunAwal}–${jabatanTahunAkhir}`} radius={[0, 4, 4, 0]}>
+                    {jabatanItems.map((d, i) => (
+                      <Cell key={i} fill={d.pct >= JABATAN_KRITIS_PCT ? PALETTE.amber : PALETTE.blue} />
+                    ))}
+                    <LabelList
+                      content={(p: any) => {
+                        const d = jabatanItems[p.index];
+                        if (!d) return null;
+                        return (
+                          <text x={p.x + p.width + 6} y={p.y + p.height / 2} dominantBaseline="central"
+                            style={{ fontSize: 10, fontWeight: 600, fill: "#475569" }}>
+                            {fmt(d.pensiun)}
+                            <tspan style={{ fontWeight: 400, fill: "#94a3b8" }}> · {fmtPct(d.pct)}%</tspan>
+                          </text>
+                        );
+                      }}
+                    />
+                  </Bar>
+                </ReBarChart>
+              </ResponsiveContainer>
+              <div className="flex items-center gap-4 mt-2 justify-center">
+                <div className="flex items-center gap-1.5">
+                  <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: PALETTE.blue }} />
+                  <span className="text-[10px] text-gray-500">Kurang dari {JABATAN_KRITIS_PCT}% pemangku pensiun</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: PALETTE.amber }} />
+                  <span className="text-[10px] text-gray-500">{JABATAN_KRITIS_PCT}% atau lebih pemangku pensiun</span>
+                </div>
+              </div>
+            </>
+          )}
         </Card>
 
         <Card>
@@ -654,10 +828,9 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
               <YAxis type="category" dataKey="eselon" tick={{ fontSize: 10 }} axisLine={false} tickLine={false} width={72} />
               <Tooltip content={<ChartTip />} />
               <Bar dataKey="jumlah" name="Pejabat mendekati BUP" radius={[0, 4, 4, 0]}>
-                {eselon_risk.map((d, i) => {
-                  const { fill, opacity } = rankBarColor(i);
-                  return <Cell key={i} fill={fill} fillOpacity={opacity} />;
-                })}
+                {eselon_risk.map((_, i) => (
+                  <Cell key={i} fill={i === 0 ? PALETTE.amber : PALETTE.blue} />
+                ))}
               </Bar>
             </ReBarChart>
           </ResponsiveContainer>
@@ -686,12 +859,12 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
           </div>
           <div className="flex-1 space-y-3">
             <div>
-              <p className="text-white text-sm font-bold mb-1.5">Rekomendasi AI — Skor Komposit Risiko Regenerasi</p>
-              <p className="text-slate-300 text-sm leading-relaxed">
+              <p className="text-white text-sm font-bold mb-1.5">Rekomendasi AI</p>
+              <p className="text-white text-sm leading-relaxed">
                 {aiHeadline ? (
                   // Headline dari Gemini (GET /api/insights), sudah merujuk data
                   // dashboard terbaru — dipakai selama tersedia.
-                  aiHeadline
+                  renderBold(aiHeadline)
                 ) : (
                   // Fallback: dirakit dari data live selama headline AI belum ada
                   // (masih loading pertama kali, atau endpoint /api/insights gagal
@@ -700,7 +873,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                     Berdasarkan analisis skor komposit risiko regenerasi terhadap {fmt(summary.total_asn)} ASN,{" "}
                     {topRiskOpd && (
                       <>
-                        <span className="text-orange-400 font-bold">{topRiskOpd.nama}</span> menunjukkan risiko regenerasi tertinggi
+                        <span className="text-white font-bold">{topRiskOpd.nama}</span> menunjukkan risiko regenerasi tertinggi
                         (skor komposit {topRiskOpd.skor}/100){highestPensiunYear ? `, dengan puncak pensiun pada ${highestPensiunYear.year} (${fmt(highestPensiunYear.total)} pegawai)` : ""}.
                       </>
                     )}
@@ -717,7 +890,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                   {aiGeneratedAt && !aiLoading && (
                     <span className="text-slate-500 text-[10px]">
                       {aiStale && (
-                        <span className="text-amber-400/80 mr-1" title={aiError || "Layanan AI sedang gangguan, menampilkan hasil terakhir yang tersimpan"}>
+                        <span className="text-amber-400/80 mr-1" title={aiStaleReason || aiError || "Layanan AI sedang gangguan, menampilkan hasil terakhir yang tersimpan"}>
                           (belum terbaru)
                         </span>
                       )}
@@ -743,7 +916,7 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                   {displayedInsights.map((ins, i) => {
                     const { mark, color } = LEVEL_STYLE[ins.level];
                     return (
-                      <li key={i} className="flex items-start gap-2.5 text-slate-300 text-sm">
+                      <li key={i} className="flex items-start gap-2.5 text-white text-sm">
                         <span className={`${color} font-bold flex-shrink-0 mt-0.5`}>{mark}</span>
                         <span>{ins.text}</span>
                       </li>
@@ -759,10 +932,6 @@ const BerandaPage = ({ onNav }: { onNav: (id: string) => void }) => {
                 </p>
               )}
             </div>
-            <p className="text-slate-500 text-xs flex items-center gap-1.5">
-              <FileText size={10} />
-              Berdasarkan Pergub Jatim No. 45/2022 tentang Manajemen Kepegawaian Daerah
-            </p>
           </div>
         </div>
       </section>

@@ -88,8 +88,15 @@ function buildRekomendasi(o: OpdRow): string {
 }
 
 // ── AI Insight per OPD ─────────────────────────────────────────────────────
-// Endpoint: GET /api/insights/opd/{id}. Backend yang mengurus cache di Supabase
-// (tabel ai_insights_opd_cache) dan hanya generate ulang kalau data OPD berubah.
+// Dua jenis insight, masing-masing dengan endpoint dan tabel cache sendiri di Supabase.
+// Backend hanya generate ulang kalau datanya berubah.
+//   "prioritas": tab Prioritas Tindakan. Jabatan berisiko, kriteria skor, komposisi generasi.
+//                GET /api/insights/opd/{id}      (tabel ai_insights_opd_cache)
+//   "kpi":       tab Semua OPD. Membahas KPI di baris itu (Total ASN, usia, pensiun, skor
+//                komposit/struktural/fungsional) dibanding provinsi.
+//                GET /api/insights/opd/{id}/kpi  (tabel ai_insights_opd_kpi_cache)
+
+type InsightVariant = "prioritas" | "kpi";
 
 type InsightLevel = "critical" | "warning" | "info";
 
@@ -103,26 +110,27 @@ interface OpdInsight {
 
 // Cache sementara selama halaman terbuka, supaya buka-tutup baris OPD yang
 // sama tidak memanggil backend berulang. Dikosongkan tiap halaman dimuat ulang.
-const insightRequests = new Map<number, Promise<OpdInsight>>();
+const insightRequests = new Map<string, Promise<OpdInsight>>();
 
-function fetchOpdInsight(id: number): Promise<OpdInsight> {
-  let req = insightRequests.get(id);
+function fetchOpdInsight(id: number, variant: InsightVariant): Promise<OpdInsight> {
+  const key = `${variant}:${id}`;
+  let req = insightRequests.get(key);
   if (!req) {
-    req = fetch(`/api/insights/opd/${id}`)
+    req = fetch(variant === "kpi" ? `/api/insights/opd/${id}/kpi` : `/api/insights/opd/${id}`)
       .then(res => {
         if (!res.ok) throw new Error(`status ${res.status}`);
         return res.json() as Promise<OpdInsight>;
       })
       .catch(err => {
-        insightRequests.delete(id);
+        insightRequests.delete(key);
         throw err;
       });
-    insightRequests.set(id, req);
+    insightRequests.set(key, req);
   }
   return req;
 }
 
-function useOpdInsight(id: number) {
+function useOpdInsight(id: number, variant: InsightVariant) {
   const [state, setState] = useState<{ data: OpdInsight | null; loading: boolean; error: string | null }>(
     { data: null, loading: true, error: null },
   );
@@ -130,11 +138,11 @@ function useOpdInsight(id: number) {
   useEffect(() => {
     let cancelled = false;
     setState({ data: null, loading: true, error: null });
-    fetchOpdInsight(id)
+    fetchOpdInsight(id, variant)
       .then(data => { if (!cancelled) setState({ data, loading: false, error: null }); })
       .catch(err => { if (!cancelled) setState({ data: null, loading: false, error: err.message || "Gagal memuat insight" }); });
     return () => { cancelled = true; };
-  }, [id]);
+  }, [id, variant]);
 
   return state;
 }
@@ -150,11 +158,13 @@ const formatWaktu = (iso: string) =>
     day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
   });
 
-const AiInsightCard = ({ opd }: { opd: OpdRow }) => {
-  const { data, loading, error } = useOpdInsight(opd.id);
+const AiInsightCard = ({ opd, variant = "prioritas", className = "" }: {
+  opd: OpdRow; variant?: InsightVariant; className?: string;
+}) => {
+  const { data, loading, error } = useOpdInsight(opd.id, variant);
 
   return (
-    <div className="flex items-start gap-3 bg-slate-800 rounded-xl p-4">
+    <div className={`flex items-start gap-3 bg-slate-800 rounded-xl p-4 ${className}`}>
       <div className="w-7 h-7 rounded-full bg-blue-600 flex items-center justify-center flex-shrink-0 mt-0.5">
         <Sparkles size={13} className="text-white" />
       </div>
@@ -617,6 +627,7 @@ const SemuaOpdTab = ({ data }: { data: OpdRow[] }) => {
                           Catatan: Skor Komposit, Struktural, dan Fungsional dihitung dari data yang sama (kriteria berbeda),
                           jadi wajar kalau angkanya tidak sama persis — masing-masing menyorot sudut pandang berbeda.
                         </p>
+                        <AiInsightCard opd={opd} variant="kpi" className="mt-3" />
                       </td>
                     </tr>
                   )}
@@ -649,37 +660,6 @@ const SemuaOpdTab = ({ data }: { data: OpdRow[] }) => {
           </button>
         </div>
       </div>
-
-      <section className="space-y-3">
-        <h2 className="text-sm font-black text-gray-700 uppercase tracking-widest flex items-center gap-2">
-          <Shield size={14} className="text-blue-500" />
-          Rekomendasi &amp; Insight Utama
-        </h2>
-        <div className="flex items-start gap-4 bg-slate-800 rounded-2xl p-5">
-          <div className="w-9 h-9 rounded-full bg-blue-600 flex items-center justify-center flex-shrink-0 mt-0.5">
-            <Shield size={15} className="text-white" />
-          </div>
-          <div className="flex-1 space-y-3">
-            <p className="text-white text-sm font-bold">Prioritaskan PNS untuk Jabatan Struktural</p>
-            <p className="text-slate-300 text-sm leading-relaxed">
-              Ranking berbasis skor komposit sengaja tidak dibobotkan oleh jumlah pegawai — OPD kecil dengan proporsi pensiun tinggi
-              bisa jadi lebih rentan dibanding OPD besar dengan proporsi kecil. Gunakan Skor Komposit untuk perbandingan yang adil antar OPD.
-            </p>
-            <div className="border-t border-slate-700 pt-3">
-              <ul className="space-y-2">
-                <li className="flex items-start gap-2.5 text-slate-300 text-sm">
-                  <span className="text-amber-400 font-bold flex-shrink-0 mt-0.5">⚠</span>
-                  <span><span className="text-white font-semibold">PPPK tidak bisa mengisi Eselon I–IV.</span> OPD dengan komposisi PPPK tinggi akan kesulitan mengisi posisi struktural saat pejabat PNS-nya pensiun.</span>
-                </li>
-                <li className="flex items-start gap-2.5 text-slate-300 text-sm">
-                  <span className="text-blue-400 font-bold flex-shrink-0 mt-0.5">→</span>
-                  <span>Gunakan filter <span className="text-white font-semibold">"Risiko Struktural"</span> untuk mengidentifikasi OPD paling rentan kehilangan jabatan struktural.</span>
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </section>
     </>
   );
 };

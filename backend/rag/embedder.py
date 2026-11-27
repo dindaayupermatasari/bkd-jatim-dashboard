@@ -2,6 +2,7 @@
 import math
 import os
 import time
+from functools import lru_cache
 
 from google import genai
 from google.genai import errors, types
@@ -17,7 +18,7 @@ def _get_client() -> genai.Client:
         key = os.getenv("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY belum diisi di backend/.env")
-        _client = genai.Client(api_key=key)
+        _client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20_000))
     return _client
 
 
@@ -54,5 +55,11 @@ def embed_documents(texts: list[str]) -> list[list[float]]:
     return _embed(texts, "RETRIEVAL_DOCUMENT")
 
 
+@lru_cache(maxsize=512)
+def _embed_query_cached(text: str) -> tuple[float, ...]:
+    return tuple(_embed([text], "RETRIEVAL_QUERY")[0])
+
+
 def embed_query(text: str) -> list[float]:
-    return _embed([text], "RETRIEVAL_QUERY")[0]
+    """Teks yang sama dalam satu proses hanya di-embed sekali (satu pertanyaan bisa dicari 2-3 kali)."""
+    return list(_embed_query_cached(text.strip()))

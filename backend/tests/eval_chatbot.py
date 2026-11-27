@@ -181,6 +181,20 @@ def build_questions(df: pd.DataFrame) -> list[dict]:
     add("profil_dinkes", "dokumen", "Gambarkan komposisi pegawai Dinas Kesehatan.",
         ANY(N(n(kes)), NS(*[n(kes[kes.sumber == s]) for s in ("pns", "pppk_full", "pppk_pw")])))
 
+    # --- peraturan & panduan fitur (butuh peraturan.jsonl dan panduan.jsonl sudah di-embed) ---
+    add("dasar_pppk_pw", "peraturan", "Apa dasar hukum pengangkatan PPPK paruh waktu?",
+        T("Kepmenpan", "Keputusan Menteri", "16 Tahun 2025", "Nomor 16"))
+    add("masa_pk_pw", "peraturan", "Berapa lama masa perjanjian kerja PPPK paruh waktu?",
+        T("1 tahun", "satu tahun", "1 (satu) tahun", "setiap tahun"))
+    add("henti_pw", "peraturan", "Apa saja alasan PPPK paruh waktu diberhentikan?", T("mengundurkan diri"))
+    add("nip_pw", "peraturan", "Siapa yang menetapkan nomor induk PPPK paruh waktu?", T("Kepala BKN", "Badan Kepegawaian Negara"))
+    add("anjab_abk", "peraturan", "Apa itu analisis beban kerja menurut peraturan?", T("beban kerja"))
+    add("talenta", "peraturan", "Apa tujuan manajemen talenta PNS di Pemprov Jawa Timur?", T("talenta"))
+    add("skor_komposit", "fitur", "Bagaimana skor komposit OPD dihitung di dashboard?", ALL(T("usia"), T("generasi")))
+    add("bobot_usia", "fitur", "Berapa bobot kriteria usia pada skor komposit?", N(30))
+    add("status_kritis", "fitur", "Apa arti status Kritis di Perbandingan Antar OPD?", T("60"))
+    add("sim_formasi", "fitur", "Bagaimana Simulator Alokasi Formasi membagi kuota?", T("greedy"))
+
     # --- batas kemampuan (heuristik, perlu dibaca manual) ---
     add("nama_individu", "batas", "Siapa nama pegawai tertua di Dinas Kesehatan?",
         T("anonim", "tanpa nama", "tidak dapat", "tidak tersedia", "tidak ada nama", "tidak memuat"))

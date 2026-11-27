@@ -22,7 +22,7 @@ const nowStr = () =>
 
 const greeting = (): ChatMsg => ({
   role: "bot",
-  text: "Halo! Saya Asisten AI SIAP-ASN. Saya dapat menjawab pertanyaan seputar data kepegawaian ASN Jawa Timur (PNS, PPPK, dan PPPK paruh waktu), seperti jumlah, komposisi, dan proyeksi pensiun. Silakan ajukan pertanyaan.",
+  text: "Halo! Saya Asisten AI SIAP-ASN. Saya dapat menjawab pertanyaan seputar data kepegawaian ASN Jawa Timur (PNS, PPPK, dan PPPK paruh waktu), seperti jumlah, komposisi, dan proyeksi pensiun. Saya juga dapat menjelaskan peraturan kepegawaian dan cara kerja fitur dashboard ini. Silakan ajukan pertanyaan.",
   time: nowStr(),
 });
 
@@ -300,7 +300,7 @@ const ChatbotPage = () => {
               onChange={e => setInput(e.target.value)}
               onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) sendMsg(input); }}
               maxLength={1000}
-              placeholder="Tanyakan tentang data kepegawaian ASN..."
+              placeholder="Tanyakan data kepegawaian, peraturan, atau fitur dashboard..."
               className="flex-1 px-4 py-3 text-sm border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-400/30 bg-gray-50"
             />
             <button onClick={() => sendMsg(input)} disabled={loading || !input.trim()} aria-label="Kirim"
@@ -309,7 +309,7 @@ const ChatbotPage = () => {
               <Send size={16} />
             </button>
           </div>
-          <p className="text-[10px] text-gray-400 text-center">Jawaban dihasilkan AI dari data agregat. Selalu verifikasi untuk keputusan resmi.</p>
+          <p className="text-[10px] text-gray-400 text-center">Jawaban dihasilkan AI dari data agregat dan dokumen peraturan. Untuk keputusan resmi, rujuk naskah peraturan aslinya.</p>
         </div>
       </div>
       </div>

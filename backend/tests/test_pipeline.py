@@ -74,18 +74,22 @@ for s, n in want.sumber.value_counts().items():
 check("A. perencana dipanggil 2x (perbaikan)", state["planner_calls"] == 2, state["planner_calls"])
 check("A. jawaban dikembalikan", r["answer"] == "JAWABAN-TIRUAN")
 
-# B. dokumen: filter tidak menemukan apa-apa -> diulang tanpa filter
+# B. dokumen: filter tidak menemukan apa-apa -> diulang tanpa filter; kunci filter tak dikenal dibuang
 SCRIPT["Pertanyaan: Apa itu BUP?"] = [json.dumps({"queries": [], "search": "pengertian BUP", "search_filter": {"type": "glosarium", "xx": "buang"}})]
 state["search_calls"].clear()
 r = pipeline.answer("Apa itu BUP?")
-check("B. dua kali cari (dengan lalu tanpa filter)", len(state["search_calls"]) == 2, state["search_calls"])
-check("B. kunci filter tak dikenal dibuang", state["search_calls"][0][1] == {"type": "glosarium"}, state["search_calls"])
+check("B. pencarian dengan filter glosarium dicoba", ({"type": "glosarium"} in [c[1] for c in state["search_calls"]]), state["search_calls"])
+check("B. kunci filter tak dikenal dibuang", all(c[1] in (None, {"type": "glosarium"}) for c in state["search_calls"]), state["search_calls"])
 check("B. dokumen masuk konteks", "glosarium:bup" in r["context"])
 
-# C. sapaan: tanpa konteks
+# C. sapaan/di luar topik: tidak ada angka dan dokumen tidak cukup mirip -> "tidak ada data" TANPA memanggil LLM jawaban
 SCRIPT["Pertanyaan: halo"] = [json.dumps({"queries": [], "search": None, "search_filter": None})]
+retriever.search = lambda q, k=6, filter=None: [{"key": "x", "content": "x", "metadata": {}, "similarity": 0.2}]
+state["answer_ctx"] = None
 r = pipeline.answer("halo")
-check("C. konteks kosong", r["context"] == "(tidak ada konteks)", r["context"])
+check("C. jawaban 'tidak ada data'", r["answer"] == pipeline.NO_DATA_ANSWER, r["answer"])
+check("C. LLM jawaban tidak dipanggil", state["answer_ctx"] is None)
+retriever.search = fake_search
 
 # D. perencana mengembalikan sampah dua kali -> jatuh ke pencarian dokumen dengan pertanyaan asli
 SCRIPT["Pertanyaan: pertanyaan aneh"] = ["bukan json", "masih bukan json"]
@@ -107,15 +111,26 @@ print("      panjang prompt perencana:", len(sp), "karakter (±", len(sp) // 4, 
 check("G. format angka", pipeline._fmt(17705) == "17.705" and pipeline._fmt(34.5) == "34,50", (pipeline._fmt(17705), pipeline._fmt(34.5)))
 
 
-# H. konteks memuat baris TOTAL dan tidak membawa dokumen bila perencana tidak meminta pencarian
+# H. konteks memuat baris TOTAL dan deskripsi pensiun/BUP
 pens = {"queries": [{"metric": "count", "group_by": ["sumber"], "filters": [{"column": "tahun_bup", "op": "eq", "value": 2027}]}], "search": None, "search_filter": None}
 SCRIPT["Pertanyaan: Berapa proyeksi pensiun 2027?"] = [json.dumps(pens)]
-state["search_calls"].clear()
 r = pipeline.answer("Berapa proyeksi pensiun 2027?")
 tot = f"{int((df.tahun_bup == 2027).sum()):,}".replace(",", ".")
-check("H. konteks memuat TOTAL", f"TOTAL semua kelompok di atas: {tot}" in r["context"], r["context"])
-check("H. label pensiun/BUP di konteks", "yang pensiun (mencapai BUP)" in r["context"], r["context"])
-check("H. tanpa pencarian dokumen", not state["search_calls"] and "[Dokumen" not in r["context"])
+check("H. konteks memuat TOTAL", f"TOTAL seluruh kelompok: {tot}" in r["context"], r["context"])
+check("H. label pensiun/BUP di konteks", "batas usia pensiun" in r["context"], r["context"])
+
+# I. pertanyaan yang sama tanpa riwayat dijawab dari cache (tanpa memanggil perencana lagi)
+n = state["planner_calls"]
+r2 = pipeline.answer("Berapa proyeksi pensiun 2027?")
+check("I. cache: perencana tidak dipanggil lagi", state["planner_calls"] == n and r2["answer"] == r["answer"], state["planner_calls"])
+
+# J. angka ada, dokumen tidak mirip: tetap dijawab LLM (gerbang hanya untuk kasus tanpa angka)
+retriever.search = lambda q, k=6, filter=None: [{"key": "x", "content": "x", "metadata": {}, "similarity": 0.1}]
+SCRIPT["Pertanyaan: Jumlah pensiun 2028?"] = [json.dumps({**pens, "queries": [{**pens["queries"][0], "filters": [{"column": "tahun_bup", "op": "eq", "value": 2028}]}]})]
+state["answer_ctx"] = None
+r = pipeline.answer("Jumlah pensiun 2028?")
+check("J. ada angka -> LLM tetap dipanggil", state["answer_ctx"] is not None and r["answer"] == "JAWABAN-TIRUAN")
+retriever.search = fake_search
 
 print("\nSEMUA LULUS" if ok else "\nADA YANG GAGAL")
 sys.exit(0 if ok else 1)

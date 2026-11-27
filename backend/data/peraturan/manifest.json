@@ -1,0 +1,198 @@
+[
+ {
+  "slug": "uu-20-2023",
+  "file": "UU Nomor 20 Tahun 2023.pdf",
+  "nama_pendek": "UU 20/2023",
+  "jenis": "Undang-Undang",
+  "nomor": "20",
+  "tahun": 2023,
+  "judul": "Undang-Undang Nomor 20 Tahun 2023 tentang Aparatur Sipil Negara",
+  "fitur": [
+   "beranda",
+   "proyeksi_pensiun",
+   "perbandingan_opd",
+   "simulator_formasi"
+  ]
+ },
+ {
+  "slug": "pp-11-2017",
+  "file": "PP 11 TAHUN 2017.pdf",
+  "nama_pendek": "PP 11/2017",
+  "jenis": "Peraturan Pemerintah",
+  "nomor": "11",
+  "tahun": 2017,
+  "judul": "Peraturan Pemerintah Nomor 11 Tahun 2017 tentang Manajemen Pegawai Negeri Sipil",
+  "fitur": [
+   "beranda",
+   "proyeksi_pensiun",
+   "perbandingan_opd",
+   "simulator_formasi"
+  ]
+ },
+ {
+  "slug": "pp-17-2020",
+  "file": "PP_17_2020.pdf",
+  "nama_pendek": "PP 17/2020",
+  "jenis": "Peraturan Pemerintah",
+  "nomor": "17",
+  "tahun": 2020,
+  "judul": "Peraturan Pemerintah Nomor 17 Tahun 2020 tentang Perubahan atas PP Nomor 11 Tahun 2017 tentang Manajemen PNS",
+  "mengubah": "PP 11/2017",
+  "fitur": [
+   "beranda",
+   "proyeksi_pensiun",
+   "perbandingan_opd",
+   "simulator_formasi"
+  ]
+ },
+ {
+  "slug": "pp-49-2018",
+  "file": "PP Nomor 49 Tahun 2018.pdf",
+  "nama_pendek": "PP 49/2018",
+  "jenis": "Peraturan Pemerintah",
+  "nomor": "49",
+  "tahun": 2018,
+  "judul": "Peraturan Pemerintah Nomor 49 Tahun 2018 tentang Manajemen Pegawai Pemerintah dengan Perjanjian Kerja (PPPK)",
+  "fitur": [
+   "beranda",
+   "proyeksi_pensiun",
+   "simulator_formasi"
+  ]
+ },
+ {
+  "slug": "kepmenpanrb-16-2025",
+  "file": "2025kepmenpanrb016.pdf",
+  "nama_pendek": "Kepmenpan RB 16/2025",
+  "jenis": "Keputusan Menteri PANRB",
+  "nomor": "16",
+  "tahun": 2025,
+  "judul": "Keputusan Menteri PANRB Nomor 16 Tahun 2025 tentang Pegawai Pemerintah dengan Perjanjian Kerja Paruh Waktu",
+  "fitur": [
+   "beranda",
+   "kualitas_data",
+   "simulator_formasi"
+  ],
+  "mode": "diktum",
+  "manual_text": "data/peraturan_text_manual/kepmenpanrb-16-2025.txt"
+ },
+ {
+  "slug": "se-bkn-6-2025",
+  "file": "2025peraturanlembagapemerintahnonkementerian6-2616.pdf",
+  "nama_pendek": "SE Kepala BKN 6/2025",
+  "jenis": "Surat Edaran Kepala BKN",
+  "nomor": "6",
+  "tahun": 2025,
+  "judul": "Surat Edaran Kepala BKN Nomor 6 Tahun 2025 tentang Tata Cara Penetapan NIP PPPK Paruh Waktu",
+  "fitur": [
+   "beranda",
+   "kualitas_data"
+  ],
+  "mode": "paragraf",
+  "drop_lampiran": true
+ },
+ {
+  "slug": "permenpanrb-6-2024",
+  "file": "2024permenpanrb006.pdf",
+  "nama_pendek": "Permenpan RB 6/2024",
+  "jenis": "Peraturan Menteri PANRB",
+  "nomor": "6",
+  "tahun": 2024,
+  "judul": "Peraturan Menteri PANRB Nomor 6 Tahun 2024 tentang Pengadaan Pegawai ASN",
+  "fitur": [
+   "simulator_formasi",
+   "beranda"
+  ]
+ },
+ {
+  "slug": "permenpanrb-1-2020",
+  "file": "Permenpan RB Nomor 1 Tahun 2020.pdf",
+  "nama_pendek": "Permenpan RB 1/2020",
+  "jenis": "Peraturan Menteri PANRB",
+  "nomor": "1",
+  "tahun": 2020,
+  "judul": "Peraturan Menteri PANRB Nomor 1 Tahun 2020 tentang Pedoman Analisis Jabatan dan Analisis Beban Kerja",
+  "fitur": [
+   "simulator_formasi"
+  ]
+ },
+ {
+  "slug": "perban-bkn-7-2023",
+  "file": "2023peraturanlembagapemerintahnonkementerian7-2574.pdf",
+  "nama_pendek": "Perban BKN 7/2023",
+  "jenis": "Peraturan BKN",
+  "nomor": "7",
+  "tahun": 2023,
+  "judul": "Peraturan BKN Nomor 7 Tahun 2023 tentang Sistem Informasi Aparatur Sipil Negara (SIASN)",
+  "fitur": [
+   "kualitas_data",
+   "beranda"
+  ]
+ },
+ {
+  "slug": "pergub-61-2022",
+  "file": "2022PGJATIM0035061.pdf",
+  "nama_pendek": "Pergub Jatim 61/2022",
+  "jenis": "Peraturan Gubernur Jawa Timur",
+  "nomor": "61",
+  "tahun": 2022,
+  "judul": "Peraturan Gubernur Jawa Timur Nomor 61 Tahun 2022 tentang Pola Karier PNS di Lingkungan Pemerintah Daerah",
+  "fitur": [
+   "perbandingan_opd",
+   "beranda"
+  ]
+ },
+ {
+  "slug": "pergub-62-2023",
+  "file": "2023pg00350062.pdf",
+  "nama_pendek": "Pergub Jatim 62/2023",
+  "jenis": "Peraturan Gubernur Jawa Timur",
+  "nomor": "62",
+  "tahun": 2023,
+  "judul": "Peraturan Gubernur Jawa Timur Nomor 62 Tahun 2023 tentang Manajemen Talenta PNS",
+  "fitur": [
+   "manajemen_talenta",
+   "beranda"
+  ]
+ },
+ {
+  "slug": "kepgub-471-2025",
+  "file": "2025kg00350471.pdf",
+  "nama_pendek": "Kepgub Jatim 471/2025",
+  "jenis": "Keputusan Gubernur Jawa Timur",
+  "nomor": "100.3.3.1/471/013",
+  "tahun": 2025,
+  "judul": "Keputusan Gubernur Jawa Timur Nomor 100.3.3.1/471/013/2025 tentang Tim Manajemen Talenta PNS Pemprov Jatim",
+  "fitur": [
+   "manajemen_talenta"
+  ],
+  "mode": "diktum",
+  "drop_lampiran": true
+ },
+ {
+  "slug": "pergub-45-2022",
+  "file": "2022PERGUBJATIM045.pdf",
+  "nama_pendek": "Pergub Jatim 45/2022",
+  "jenis": "Peraturan Gubernur Jawa Timur",
+  "nomor": "45",
+  "tahun": 2022,
+  "judul": "Peraturan Gubernur Jawa Timur Nomor 45 Tahun 2022 tentang Perubahan atas Pergub 75/2021 (Kedudukan, Susunan Organisasi, Tugas dan Fungsi BKD Provinsi Jawa Timur)",
+  "mengubah": "Pergub Jatim 75/2021",
+  "fitur": [
+   "umum"
+  ]
+ },
+ {
+  "slug": "perda-5-2026",
+  "file": "Peraturan Daerah Jawa Timur Nomor 5 Tahun 2026.pdf",
+  "nama_pendek": "Perda Jatim 5/2026",
+  "jenis": "Peraturan Daerah Provinsi Jawa Timur",
+  "nomor": "5",
+  "tahun": 2026,
+  "judul": "Perda Provinsi Jawa Timur Nomor 5 Tahun 2026 tentang Perubahan Kelima atas Perda 11/2016 tentang Pembentukan dan Susunan Perangkat Daerah",
+  "mengubah": "Perda Jatim 11/2016",
+  "fitur": [
+   "perbandingan_opd",
+   "beranda"
+  ]
+ }
+]

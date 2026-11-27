@@ -145,7 +145,7 @@ export const SLIDES = [
   { img: "https://images.unsplash.com/photo-1504384308090-c894fdcc538d?w=1920&h=1080&fit=crop&auto=format", headline: "Perencanaan SDM ASN yang Lebih Presisi, Berbasis Data",   sub: "Sistem analitik kepegawaian terintegrasi untuk 80.277 ASN di 56 OPD Provinsi Jawa Timur" },
   { img: "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=1920&h=1080&fit=crop&auto=format", headline: "Prediksi Pensiun Akurat hingga 10 Tahun ke Depan",         sub: "Antisipasi 9.405 ASN yang pensiun 2026–2030 dan rencanakan rekrutmen strategis lebih awal" },
   { img: "https://images.unsplash.com/photo-1460925895917-afdab827c52f?w=1920&h=1080&fit=crop&auto=format", headline: "Asisten AI yang Memahami Data Kepegawaian Anda",          sub: "Tanya jawab analitik real-time berbasis data agregat ASN untuk keputusan cepat dan tepat"  },
-  { img: "https://images.unsplash.com/photo-1497366216548-37526070297c?w=1920&h=1080&fit=crop&auto=format", headline: "Satu Platform untuk Seluruh Kebutuhan Analitik ASN",      sub: "Dari demografi real-time hingga simulasi optimasi bobot kriteria berbasis algoritma"       },
+  { img: "https://images.unsplash.com/photo-1497366216548-37526070297c?w=1920&h=1080&fit=crop&auto=format", headline: "Satu Platform untuk Seluruh Kebutuhan Analitik ASN",      sub: "Dari demografi real-time hingga simulasi alokasi formasi berbasis algoritma"       },
 ];
 
 export const QUICK_TOPICS = [
@@ -153,6 +153,8 @@ export const QUICK_TOPICS = [
   "OPD mana paling butuh rekrutmen?",
   "Berapa total ASN Jawa Timur?",
   "OPD dengan risiko regenerasi tertinggi?",
+  "Apa dasar hukum pengangkatan PPPK paruh waktu?",
+  "Bagaimana skor komposit OPD dihitung?",
 ];
 
 export const getBotResponse = (msg: string): string => {

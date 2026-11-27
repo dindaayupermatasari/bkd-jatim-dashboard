@@ -1,51 +1,48 @@
+from datetime import date
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 
+# Tanggal acuan dipakai BERSAMA dengan fitur Perbandingan Antar OPD, supaya
+# angka "pensiun 12 bulan" di dua halaman itu sama. Diimpor (bukan disalin),
+# jadi kalau tanggal acuan diperbarui di opd_service.py, halaman ini ikut.
+from app.services.opd_service import REFERENCE_DATE
+
 router = APIRouter(tags=["Proyeksi Pensiun BUP"])
 
 
 # ============================================================
-# 5b. PROYEKSI PENSIUN BUP — DETAIL (halaman Proyeksi Pensiun)
+# PROYEKSI PENSIUN BUP — DETAIL (halaman Proyeksi Pensiun)
 # ============================================================
-# Endpoint ini menyuplai semua kebutuhan halaman ProyeksiPensiunBUP.tsx:
-# KPI, chart per-OPD 2026-2035, tile per tahun, dan tabel breakdown OPD
-# dengan proyeksi tertinggi (berbasis volume DAN persentase), lengkap
-# dengan klaster jabatan dominan yang pensiun, kategori OPD, dan
-# breakdown cabang/wilayah (khusus OPD yang punya struktur cabang,
-# terutama Dinas Pendidikan). Semua dihitung dari data live.
+# Halaman ini sengaja TIDAK menghitung persentase pegawai pensiun per OPD
+# (ranking Kritis/Waspada/Aman). Itu sudah ada di fitur Perbandingan
+# Antar OPD. Alur halaman (satu bagian = satu pertanyaan):
+#   Ringkasan  -> kpi
+#   1. Seberapa besar & kapan?  -> chart_tren
+#   2. Siapa yang pensiun?      -> chart_tren (jenis ASN) + klaster_heatmap (klaster jabatan)
+#   3. Di mana?                 -> opd_beban (OPD x tahun + % pegawai); opd_top_volume &
+#                                  cabang_breakdown tetap dikirim (dipakai insight.py)
+#   4. Apa yang jatuh tempo?    -> agenda_bulanan (12 bulan ke depan)
 #
-# Tabel breakdown OPD (opd_breakdown) TIDAK dipatok ke angka tetap.
-# Default: semua OPD berstatus "Kritis" (>=20% pegawai pensiun) atau
-# "Waspada" (>=10%) ikut ditampilkan, ditambal ke minimal
-# PENSIUN_BUP_DEFAULT_MIN_OPD kalau jumlahnya terlalu sedikit. Pakai
-# ?show_all=true untuk semua OPD yang lolos ambang PENSIUN_BUP_MIN_PEGAWAI_OPD,
-# atau ?limit=N untuk memaksa N OPD teratas berdasarkan %.
-#
-# CATATAN PENTING soal kolom `opd`:
-# - Di tabel `pns`, kolom opd hanya berisi nama OPD induk
-#   (mis. "DINAS PENDIDIKAN").
-# - Di tabel `pppk_full` dan `pppk_pw`, kolom opd berisi PATH HIERARKIS
-#   penuh dipisah " - ", turun sampai level sekolah/UPT/cabang, mis.
-#   "DINAS PENDIDIKAN - CABANG DINAS PENDIDIKAN WILAYAH BLITAR - UPT
-#   SATUAN PENDIDIKAN - KABUPATEN BLITAR - SMAN 1 GARUM".
-#   Kalau di-GROUP BY opd mentah-mentah (seperti versi sebelumnya),
-#   hampir 44rb pegawai PPPK Full+PPPK PW (>separuh total ASN) akan
-#   terpecah jadi ribuan bucket unik per sekolah/UPT dan nyaris tidak
-#   pernah muncul di ranking OPD tertinggi. Karena itu di bawah ini
-#   kita selalu ekstrak dua level:
-#     opd_induk  = segmen pertama (nama OPD, untuk agregasi utama)
-#     opd_cabang = nama wilayah/cabang jika segmen kedua berpola
-#                  "CABANG DINAS ... WILAYAH X" / "... KABUPATEN X"
+# CATATAN soal kolom `opd`:
+# - Di tabel `pns`, kolom opd hanya berisi nama OPD induk.
+# - Di `pppk_full` dan `pppk_pw`, kolom opd berisi PATH HIERARKIS dipisah
+#   " - " sampai level sekolah/UPT/cabang. Jadi selalu ekstrak:
+#     opd_induk  = segmen pertama
+#     opd_cabang = wilayah dari segmen kedua kalau berpola "CABANG DINAS ..."
 
 PENSIUN_BUP_TAHUN_AWAL = 2026
 PENSIUN_BUP_TAHUN_AKHIR = 2035
 PENSIUN_BUP_TAHUN_KUMULATIF_AKHIR = 2030  # jendela "5 tahun ke depan"
-PENSIUN_BUP_MIN_PEGAWAI_OPD = 30  # ambang minimal supaya %-nya tidak bising
+PENSIUN_BUP_TOP_KLASTER = 8  # sisanya digabung jadi "Lainnya"
+PENSIUN_BUP_TOP_CABANG = 10
+PENSIUN_BUP_AGENDA_BULAN = 12
 
-_OPD_INDUK_SQL = "TRIM(split_part(opd, ' - ', 1))"
+# UPPER(TRIM(...)) sama persis dengan opd_service.py, supaya nama OPD bisa dicocokkan
+_OPD_INDUK_SQL = "UPPER(TRIM(split_part(opd, ' - ', 1)))"
 _OPD_CABANG_SQL = r"""
     CASE
         WHEN split_part(opd, ' - ', 2) LIKE 'CABANG DINAS%' THEN
@@ -57,79 +54,72 @@ _OPD_CABANG_SQL = r"""
     END
 """
 
+# CTE bersama: satu baris per ASN dengan tanggal BUP-nya.
+_SEMUA_ASN_CTE = f"""
+    semua_asn AS (
+        SELECT {_OPD_INDUK_SQL} AS opd_induk, {_OPD_CABANG_SQL} AS opd_cabang,
+               klaster, 'PNS' AS jenis, safe_to_date(tmt_bup) AS tanggal_bup
+        FROM pns
+        WHERE opd IS NOT NULL AND tmt_bup IS NOT NULL
 
-def _kategori_opd(nama_opd: str) -> str:
-    n = (nama_opd or "").upper()
-    if "RSUD" in n or n.startswith("RS ") or " RS " in f" {n} ":
-        return "RSUD / Kesehatan"
-    if any(k in n for k in ["SEKRETARIAT", "INSPEKTORAT", "BADAN"]):
-        return "Sekretariat / Badan"
-    return "Dinas"
+        UNION ALL
+
+        SELECT {_OPD_INDUK_SQL}, {_OPD_CABANG_SQL},
+               klaster, 'PPPK', safe_to_date(bup)
+        FROM pppk_full
+        WHERE opd IS NOT NULL AND bup IS NOT NULL
+
+        UNION ALL
+
+        SELECT {_OPD_INDUK_SQL}, {_OPD_CABANG_SQL},
+               klaster, 'PPPK PW', safe_to_date(tmt_bup)
+        FROM pppk_pw
+        WHERE opd IS NOT NULL AND tmt_bup IS NOT NULL
+    )
+"""
+
+# CTE untuk PENYEBUT persentase: seluruh pegawai per OPD, termasuk yang
+# kolom BUP-nya kosong (beda dengan _SEMUA_ASN_CTE yang hanya ASN ber-BUP).
+_SEMUA_PEGAWAI_CTE = f"""
+    semua_pegawai AS (
+        SELECT {_OPD_INDUK_SQL} AS opd_induk, 'PNS' AS jenis FROM pns WHERE opd IS NOT NULL
+        UNION ALL
+        SELECT {_OPD_INDUK_SQL}, 'PPPK' FROM pppk_full WHERE opd IS NOT NULL
+        UNION ALL
+        SELECT {_OPD_INDUK_SQL}, 'PPPK PW' FROM pppk_pw WHERE opd IS NOT NULL
+    )
+"""
+
+_BULAN_SINGKAT = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+                  "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+_JENIS_KEY = {"PNS": "pns", "PPPK": "pppk", "PPPK PW": "pppk_pw"}
 
 
-PENSIUN_BUP_DEFAULT_MIN_OPD = (
-    6  # kalau OPD Kritis+Waspada kurang dari ini, tambal dari ranking %
-)
+def _tambah_bulan(d: date, n: int) -> date:
+    """Geser tanggal (selalu tanggal 1) sebanyak n bulan."""
+    idx = d.year * 12 + (d.month - 1) + n
+    return date(idx // 12, idx % 12 + 1, 1)
 
 
 @router.get("/api/dashboard/pensiun-bup")
 def dashboard_pensiun_bup(
     status: str | None = None,  # None=semua, "PNS", "PPPK", "PPPK PW"
-    show_all: bool = False,  # True = tampilkan semua OPD yang lolos ambang pegawai
-    limit: int | None = None,  # batasi jumlah OPD di breakdown (override default)
     db: Session = Depends(get_db),
 ):
-    # --- Query utama: pensiun per opd_induk x opd_cabang x klaster x tahun ---
+    # --- Query utama: opd x cabang x klaster x jenis x tahun ---
     query = text(f"""
-        WITH semua_asn AS (
-            SELECT
-                {_OPD_INDUK_SQL} AS opd_induk,
-                {_OPD_CABANG_SQL} AS opd_cabang,
-                klaster,
-                'PNS' AS jenis,
-                safe_to_date(tmt_bup) AS tanggal_bup
-            FROM pns
-            WHERE opd IS NOT NULL AND tmt_bup IS NOT NULL
-
-            UNION ALL
-
-            SELECT
-                {_OPD_INDUK_SQL} AS opd_induk,
-                {_OPD_CABANG_SQL} AS opd_cabang,
-                klaster,
-                'PPPK' AS jenis,
-                safe_to_date(bup) AS tanggal_bup
-            FROM pppk_full
-            WHERE opd IS NOT NULL AND bup IS NOT NULL
-
-            UNION ALL
-
-            SELECT
-                {_OPD_INDUK_SQL} AS opd_induk,
-                {_OPD_CABANG_SQL} AS opd_cabang,
-                klaster,
-                'PPPK PW' AS jenis,
-                safe_to_date(tmt_bup) AS tanggal_bup
-            FROM pppk_pw
-            WHERE opd IS NOT NULL AND tmt_bup IS NOT NULL
-        ),
-
-        pensiun AS (
-            SELECT opd_induk, opd_cabang, klaster, jenis,
-                   EXTRACT(YEAR FROM tanggal_bup)::int AS year
-            FROM semua_asn
-            WHERE opd_induk <> ''
-              AND tanggal_bup IS NOT NULL
-              AND EXTRACT(YEAR FROM tanggal_bup) BETWEEN :tahun_awal AND :tahun_akhir
-              AND (:status IS NULL OR jenis = :status)
-        )
-
-        SELECT opd_induk, opd_cabang, klaster, year, COUNT(*) AS total
-        FROM pensiun
-        GROUP BY opd_induk, opd_cabang, klaster, year
-        ORDER BY opd_induk, year
+        WITH {_SEMUA_ASN_CTE}
+        SELECT opd_induk, opd_cabang, klaster, jenis,
+               EXTRACT(YEAR FROM tanggal_bup)::int AS year,
+               COUNT(*) AS total
+        FROM semua_asn
+        WHERE opd_induk <> ''
+          AND tanggal_bup IS NOT NULL
+          AND EXTRACT(YEAR FROM tanggal_bup) BETWEEN :tahun_awal AND :tahun_akhir
+          AND (:status IS NULL OR jenis = :status)
+        GROUP BY opd_induk, opd_cabang, klaster, jenis, year
     """)
-
     rows = (
         db.execute(
             query,
@@ -147,264 +137,289 @@ def dashboard_pensiun_bup(
         return {
             "kpi": None,
             "lonjakan": None,
-            "chart": [],
-            "year_tiles": [],
-            "opd_breakdown": [],
+            "filter_status": status,
+            "chart_tren": [],
             "opd_top_volume": [],
-            "opd_top_persen": [],
+            "opd_beban": [],
+            "total_asn_provinsi": 0,
+            "klaster_heatmap": None,
+            "agenda_bulanan": None,
+            "cabang_breakdown": None,
         }
 
-    # --- Query total pegawai per OPD induk (semua status, tanpa filter tahun) ---
-    # dipakai sebagai penyebut untuk menghitung %-pegawai yang pensiun.
-    total_pegawai_query = text(f"""
-        WITH semua AS (
-            SELECT {_OPD_INDUK_SQL} AS opd_induk FROM pns WHERE opd IS NOT NULL
-            UNION ALL
-            SELECT {_OPD_INDUK_SQL} AS opd_induk FROM pppk_full WHERE opd IS NOT NULL
-            UNION ALL
-            SELECT {_OPD_INDUK_SQL} AS opd_induk FROM pppk_pw WHERE opd IS NOT NULL
+    # --- Query agenda: 12 bulan setelah REFERENCE_DATE ---
+    # Sama dengan jendela "pensiun 12 bulan" di Perbandingan Antar OPD
+    # (REFERENCE_DATE s.d. REFERENCE_DATE + 12 bulan). Rentang pakai tanggal,
+    # bukan tahun, jadi bisa melewati pergantian tahun.
+    awal_agenda = _tambah_bulan(REFERENCE_DATE.replace(day=1), 1)
+    akhir_agenda = _tambah_bulan(awal_agenda, PENSIUN_BUP_AGENDA_BULAN)
+    agenda_rows = (
+        db.execute(
+            text(f"""
+                WITH {_SEMUA_ASN_CTE}
+                SELECT EXTRACT(YEAR FROM tanggal_bup)::int AS year,
+                       EXTRACT(MONTH FROM tanggal_bup)::int AS month,
+                       COUNT(*) AS total
+                FROM semua_asn
+                WHERE opd_induk <> ''
+                  AND tanggal_bup >= :awal AND tanggal_bup < :akhir
+                  AND (:status IS NULL OR jenis = :status)
+                GROUP BY year, month
+            """),
+            {"awal": awal_agenda, "akhir": akhir_agenda, "status": status},
         )
-        SELECT opd_induk, COUNT(*) AS total
-        FROM semua
-        WHERE opd_induk <> ''
-        GROUP BY opd_induk
-    """)
-    total_pegawai_per_opd = {
-        r["opd_induk"]: r["total"]
-        for r in db.execute(total_pegawai_query).mappings().all()
-    }
-
-    # --- Susun ulang jadi struktur nested ---
-    per_opd_year: dict[str, dict[int, int]] = {}
-    per_opd_cabang: dict[str, dict[str, int]] = {}
-    per_opd_klaster_kumulatif: dict[str, dict[str, int]] = {}
-
-    tahun_kumulatif = list(
-        range(PENSIUN_BUP_TAHUN_AWAL, PENSIUN_BUP_TAHUN_KUMULATIF_AKHIR + 1)
+        .mappings()
+        .all()
     )
 
+    # --- Agregasi ---
+    tahun_range = list(range(PENSIUN_BUP_TAHUN_AWAL, PENSIUN_BUP_TAHUN_AKHIR + 1))
+    tahun_kumulatif = [y for y in tahun_range if y <= PENSIUN_BUP_TAHUN_KUMULATIF_AKHIR]
+
+    per_opd_year: dict[str, dict[int, int]] = {}
+    per_opd_cabang: dict[str, dict[str, int]] = {}
+    per_klaster_year: dict[str, dict[int, int]] = {}
+    per_jenis_year: dict[str, dict[int, int]] = {}
+    total_per_tahun = {y: 0 for y in tahun_range}
+
     for r in rows:
-        opd = r["opd_induk"]
+        opd, y, n = r["opd_induk"], r["year"], r["total"]
         per_opd_year.setdefault(opd, {})
-        per_opd_year[opd][r["year"]] = per_opd_year[opd].get(r["year"], 0) + r["total"]
+        per_opd_year[opd][y] = per_opd_year[opd].get(y, 0) + n
 
         if r["opd_cabang"]:
             per_opd_cabang.setdefault(opd, {})
             per_opd_cabang[opd][r["opd_cabang"]] = (
-                per_opd_cabang[opd].get(r["opd_cabang"], 0) + r["total"]
+                per_opd_cabang[opd].get(r["opd_cabang"], 0) + n
             )
 
-        if r["klaster"] and r["year"] in tahun_kumulatif:
-            per_opd_klaster_kumulatif.setdefault(opd, {})
-            per_opd_klaster_kumulatif[opd][r["klaster"]] = (
-                per_opd_klaster_kumulatif[opd].get(r["klaster"], 0) + r["total"]
-            )
+        klaster = r["klaster"] or "Tidak Terklasifikasi"
+        per_klaster_year.setdefault(klaster, {})
+        per_klaster_year[klaster][y] = per_klaster_year[klaster].get(y, 0) + n
 
-    tahun_range = list(range(PENSIUN_BUP_TAHUN_AWAL, PENSIUN_BUP_TAHUN_AKHIR + 1))
+        per_jenis_year.setdefault(r["jenis"], {})
+        per_jenis_year[r["jenis"]][y] = per_jenis_year[r["jenis"]].get(y, 0) + n
+
+        total_per_tahun[y] += n
 
     def total_opd_tahun(opd: str, y: int) -> int:
         return per_opd_year.get(opd, {}).get(y, 0)
 
-    # Total per OPD selama jendela kumulatif
     total_kumulatif_per_opd = {
         opd: sum(total_opd_tahun(opd, y) for y in tahun_kumulatif)
         for opd in per_opd_year
     }
-
-    # Ranking berbasis VOLUME (dipakai untuk chart, biar OPD besar tetap kebaca)
     opd_terurut_volume = sorted(
         total_kumulatif_per_opd.items(), key=lambda kv: kv[1], reverse=True
     )
-    top5_opd = [opd for opd, _ in opd_terurut_volume[:5]]
+    total_5_tahun = sum(total_per_tahun[y] for y in tahun_kumulatif)
 
-    # Ranking berbasis PERSENTASE pegawai OPD yang pensiun (lebih adil untuk
-    # OPD kecil), dengan ambang minimal jumlah pegawai supaya %-nya tidak bising.
-    def persen_opd(opd: str) -> float:
-        total_pegawai = total_pegawai_per_opd.get(opd, 0)
-        if not total_pegawai:
-            return 0.0
-        return round(total_kumulatif_per_opd[opd] * 100.0 / total_pegawai, 1)
-
-    opd_layak_persen = [
-        opd
-        for opd in total_kumulatif_per_opd
-        if total_pegawai_per_opd.get(opd, 0) >= PENSIUN_BUP_MIN_PEGAWAI_OPD
-    ]
-    opd_terurut_persen = sorted(
-        opd_layak_persen, key=lambda opd: persen_opd(opd), reverse=True
-    )
-
-    # --- Pilih OPD mana yang masuk tabel breakdown ---
-    # Default: SEMUA OPD berstatus "Kritis" (>=20%) atau "Waspada" (>=10%),
-    # bukan angka tetap — supaya OPD berisiko tidak pernah tersembunyi hanya
-    # karena kalah ranking dari OPD lain. Kalau ternyata OPD kritis/waspada
-    # kurang dari PENSIUN_BUP_DEFAULT_MIN_OPD, ditambal dari ranking %
-    # tertinggi biar tabelnya tidak kosong/terlalu pendek.
-    # `show_all=true`  -> semua OPD yang lolos ambang PENSIUN_BUP_MIN_PEGAWAI_OPD.
-    # `limit=N`        -> paksa N OPD teratas (override kriteria di atas).
-    if show_all:
-        opd_terpilih = opd_terurut_persen
-    elif limit is not None:
-        opd_terpilih = opd_terurut_persen[: max(limit, 0)]
-    else:
-        kritis_waspada = [opd for opd in opd_terurut_persen if persen_opd(opd) >= 10]
-        opd_terpilih = (
-            kritis_waspada
-            if len(kritis_waspada) >= PENSIUN_BUP_DEFAULT_MIN_OPD
-            else opd_terurut_persen[:PENSIUN_BUP_DEFAULT_MIN_OPD]
-        )
-
-    opd_breakdown_terpilih = opd_terpilih or [o for o, _ in opd_terurut_volume[:6]]
-
-    # --- 1. Data chart 2026-2035: 5 OPD volume teratas, masing-masing garis sendiri ---
-    chart = []
-    for y in tahun_range:
-        entry = {"year": str(y)}
-        for idx, opd in enumerate(top5_opd):
-            entry[f"opd{idx + 1}"] = total_opd_tahun(opd, y)
-        chart.append(entry)
-
-    chart_series_labels = {f"opd{idx + 1}": nama for idx, nama in enumerate(top5_opd)}
-
-    # --- 2. Tile per tahun (2026-2030), total semua OPD ---
-    year_tiles = [
-        {
-            "year": str(y),
-            "total": sum(total_opd_tahun(opd, y) for opd in per_opd_year),
-        }
-        for y in tahun_kumulatif
-    ]
-
-    # --- 3. Tabel breakdown OPD, diurutkan berdasarkan % pegawai yang pensiun ---
-    # Urgensi kini berbasis persentase riil, bukan cuma ranking volume:
-    # >=20% = Kritis, 10-20% = Waspada, <10% = Aman.
-    opd_breakdown = []
-    for opd in opd_breakdown_terpilih:
-        per_tahun = [total_opd_tahun(opd, y) for y in tahun_kumulatif]
-        pct = persen_opd(opd)
-
-        if pct >= 20:
-            urgensi = "Kritis"
-        elif pct >= 10:
-            urgensi = "Waspada"
-        else:
-            urgensi = "Aman"
-
-        klaster_counts = per_opd_klaster_kumulatif.get(opd, {})
-        klaster_dominan = (
-            max(klaster_counts.items(), key=lambda kv: kv[1])[0]
-            if klaster_counts
-            else None
-        )
-
-        cabang_counts = per_opd_cabang.get(opd, {})
-        top_cabang = None
-        if cabang_counts:
-            nama_cabang, jml_cabang = max(cabang_counts.items(), key=lambda kv: kv[1])
-            top_cabang = {"nama": nama_cabang, "total": jml_cabang}
-
-        opd_breakdown.append(
-            {
-                "opd": opd,
-                "kategori": _kategori_opd(opd),
-                "years": [str(y) for y in tahun_kumulatif],
-                "y": per_tahun,
-                "total": sum(per_tahun),
-                "total_pegawai_opd": total_pegawai_per_opd.get(opd, 0),
-                "persen_opd": pct,
-                "klaster_dominan": klaster_dominan,
-                "top_cabang": top_cabang,
-                "urgensi": urgensi,
-            }
-        )
-
-    # --- 3b. Breakdown cabang/wilayah untuk OPD nomor 1 (biasanya Dinas
-    # Pendidikan) — supaya kelihatan wilayah mana yang paling butuh formasi ---
-    cabang_breakdown = None
-    if opd_breakdown:
-        opd_teratas = opd_breakdown[0]["opd"]
-        cabang_counts = per_opd_cabang.get(opd_teratas, {})
-        if cabang_counts:
-            top_cabang_list = sorted(
-                cabang_counts.items(), key=lambda kv: kv[1], reverse=True
-            )[:10]
-            cabang_breakdown = {
-                "opd": opd_teratas,
-                "cabang": [
-                    {"nama": nama, "total": total} for nama, total in top_cabang_list
-                ],
-            }
-
-    # --- 3c. Perbandingan peringkat: top 5 volume vs top 5 persentase ---
-    # Dipakai untuk insight "OPD besar (volume) belum tentu OPD genting (%)".
-    # Sengaja dua daftar terpisah, bukan satu tabel gabungan, supaya kelihatan
-    # jelas kalau OPD volume tertinggi (biasanya Dinas Pendidikan) seringkali
-    # tidak muncul sama sekali di daftar persentase tertinggi, dan sebaliknya.
     opd_top_volume = [
-        {"opd": opd, "total": total} for opd, total in opd_terurut_volume[:5]
-    ]
-    opd_top_persen = [
         {
             "opd": opd,
-            "persen_opd": persen_opd(opd),
-            "total_pegawai_opd": total_pegawai_per_opd.get(opd, 0),
+            "total": total,
+            "persen_dari_total": round(total * 100.0 / total_5_tahun, 1)
+            if total_5_tahun
+            else 0,
+            # pola per tahun (tahun_range) untuk sparkline
+            "y": [total_opd_tahun(opd, y) for y in tahun_range],
         }
-        for opd in opd_terurut_persen[:5]
+        for opd, total in opd_terurut_volume[:5]
     ]
 
-    # --- 4. KPI ringkas ---
-    pensiun_tahun_ini = sum(
-        total_opd_tahun(opd, PENSIUN_BUP_TAHUN_AWAL) for opd in per_opd_year
+    # --- Beban pensiun per OPD (semua OPD): jumlah per tahun pada jendela
+    # 5 tahun + persentase terhadap seluruh pegawai OPD. Murni data BUP;
+    # TIDAK memakai skor/kategori Perbandingan Antar OPD.
+    pegawai_rows = (
+        db.execute(
+            text(f"""
+                WITH {_SEMUA_PEGAWAI_CTE}
+                SELECT opd_induk, COUNT(*) AS total
+                FROM semua_pegawai
+                WHERE opd_induk <> '' AND (:status IS NULL OR jenis = :status)
+                GROUP BY opd_induk
+            """),
+            {"status": status},
+        )
+        .mappings()
+        .all()
     )
-    kumulatif_5_tahun = sum(year_tiles[i]["total"] for i in range(len(year_tiles)))
-    opd_tertinggi_volume_nama, opd_tertinggi_volume_total = (
-        opd_terurut_volume[0] if opd_terurut_volume else (None, 0)
-    )
-    opd_tertinggi_persen_nama = opd_terurut_persen[0] if opd_terurut_persen else None
+    pegawai_per_opd = {r["opd_induk"]: r["total"] for r in pegawai_rows}
+    # Penyebut persentase = SELURUH pegawai Jawa Timur (mengikuti filter jenis),
+    # bukan pegawai per OPD. Dihitung dari semua OPD, termasuk yang tidak
+    # punya pensiun pada rentang tahun, supaya angkanya utuh.
+    total_asn_provinsi = sum(pegawai_per_opd.values())
 
+    opd_beban = []
+    for opd, total in opd_terurut_volume:
+        y_jendela = [total_opd_tahun(opd, y) for y in tahun_kumulatif]
+        total_pegawai = pegawai_per_opd.get(opd, 0)
+        opd_beban.append(
+            {
+                "opd": opd,
+                "total": total,
+                "total_asn_opd": total_pegawai,
+                # % terhadap seluruh pegawai Jawa Timur
+                "persen_pegawai": round(total * 100.0 / total_asn_provinsi, 2)
+                if total_asn_provinsi
+                else 0,
+                "puncak_tahun": tahun_kumulatif[max(range(len(y_jendela)), key=lambda i: y_jendela[i])]
+                if total
+                else None,
+                "y": y_jendela,
+            }
+        )
+
+    # --- 2. Tren per tahun: komposisi jenis ASN + kumulatif ---
+    total_10_tahun = sum(total_per_tahun.values())
+    chart_tren = []
+    kumulatif = 0
+    for y in tahun_range:
+        kumulatif += total_per_tahun[y]
+        entry = {
+            "year": str(y),
+            "total": total_per_tahun[y],
+            "kumulatif": kumulatif,
+            "kumulatif_persen": round(kumulatif * 100.0 / total_10_tahun, 1)
+            if total_10_tahun
+            else 0,
+        }
+        for jenis, key in _JENIS_KEY.items():
+            entry[key] = per_jenis_year.get(jenis, {}).get(y, 0)
+        chart_tren.append(entry)
+
+    # --- 3. Heatmap klaster jabatan x tahun ---
+    # Ranking untuk grafik memakai jendela 5 tahun (tahun_kumulatif), sedangkan
+    # klaster_terurut (10 tahun) tetap dipakai KPI "Klaster Jabatan Terbanyak".
+    klaster_terurut = sorted(
+        per_klaster_year.items(), key=lambda kv: sum(kv[1].values()), reverse=True
+    )
+    klaster_terurut_5 = sorted(
+        per_klaster_year.items(),
+        key=lambda kv: sum(kv[1].get(y, 0) for y in tahun_kumulatif),
+        reverse=True,
+    )
+    klaster_top = klaster_terurut_5[:PENSIUN_BUP_TOP_KLASTER]
+    klaster_sisa = klaster_terurut_5[PENSIUN_BUP_TOP_KLASTER:]
+
+    def _baris_klaster(nama: str, per_year: dict[int, int]) -> dict:
+        y_list = [per_year.get(y, 0) for y in tahun_range]
+        total = sum(y_list)
+        idx_puncak = max(range(len(y_list)), key=lambda i: y_list[i])
+        return {
+            "klaster": nama,
+            "y": y_list,
+            "total": total,
+            "total_5_tahun": sum(per_year.get(y, 0) for y in tahun_kumulatif),
+            "persen_dari_total": round(total * 100.0 / total_10_tahun, 1)
+            if total_10_tahun
+            else 0,
+            "puncak_tahun": tahun_range[idx_puncak],
+            "puncak_total": y_list[idx_puncak],
+        }
+
+    heatmap_rows = [_baris_klaster(nama, py) for nama, py in klaster_top]
+    if klaster_sisa:
+        gabungan: dict[int, int] = {}
+        for _, py in klaster_sisa:
+            for y, n in py.items():
+                gabungan[y] = gabungan.get(y, 0) + n
+        heatmap_rows.append(_baris_klaster(f"Lainnya ({len(klaster_sisa)} klaster)", gabungan))
+
+    klaster_heatmap = {"years": [str(y) for y in tahun_range], "rows": heatmap_rows}
+
+    # --- 4. Agenda bulanan 12 bulan ke depan (zero-fill) ---
+    per_bulan = {(r["year"], r["month"]): r["total"] for r in agenda_rows}
+    agenda_list = []
+    for i in range(PENSIUN_BUP_AGENDA_BULAN):
+        d = _tambah_bulan(awal_agenda, i)
+        agenda_list.append(
+            {
+                "label": f"{_BULAN_SINGKAT[d.month - 1]} {str(d.year)[2:]}",
+                "year": d.year,
+                "month": d.month,
+                "total": per_bulan.get((d.year, d.month), 0),
+            }
+        )
+    total_agenda = sum(a["total"] for a in agenda_list)
+    puncak_agenda = max(agenda_list, key=lambda a: a["total"])
+    agenda_bulanan = {
+        "tanggal_acuan": REFERENCE_DATE.isoformat(),
+        "dari": agenda_list[0]["label"],
+        "sampai": agenda_list[-1]["label"],
+        "total": total_agenda,
+        "rata_rata_per_bulan": round(total_agenda / PENSIUN_BUP_AGENDA_BULAN),
+        "bulan_puncak": {"label": puncak_agenda["label"], "total": puncak_agenda["total"]}
+        if total_agenda
+        else None,
+        "bulan": agenda_list,
+    }
+
+    # --- 5. Sebaran cabang/wilayah: OPD volume terbesar yang punya data cabang ---
+    cabang_breakdown = None
+    for opd, _ in opd_terurut_volume:
+        cabang_counts = per_opd_cabang.get(opd)
+        if cabang_counts:
+            top_cabang = sorted(cabang_counts.items(), key=lambda kv: kv[1], reverse=True)
+            cabang_breakdown = {
+                "opd": opd,
+                "total_cabang_terdeteksi": sum(cabang_counts.values()),
+                "cabang": [
+                    {"nama": nama, "total": total}
+                    for nama, total in top_cabang[:PENSIUN_BUP_TOP_CABANG]
+                ],
+            }
+            break
+
+    # --- 6. KPI ---
+    puncak_idx = max(range(len(tahun_range)), key=lambda i: total_per_tahun[tahun_range[i]])
+    # KPI tetap berbasis 10 tahun (sesuai label kartu), terpisah dari ranking grafik
+    klaster_utama = _baris_klaster(*klaster_terurut[0]) if klaster_terurut else None
     kpi = {
         "pensiun_tahun_ini": {
             "tahun": PENSIUN_BUP_TAHUN_AWAL,
-            "total": pensiun_tahun_ini,
+            "total": total_per_tahun[PENSIUN_BUP_TAHUN_AWAL],
         },
         "kumulatif_5_tahun": {
             "dari_tahun": PENSIUN_BUP_TAHUN_AWAL,
             "sampai_tahun": PENSIUN_BUP_TAHUN_KUMULATIF_AKHIR,
-            "total": kumulatif_5_tahun,
+            "total": total_5_tahun,
         },
+        "tahun_puncak": {
+            "tahun": tahun_range[puncak_idx],
+            "total": total_per_tahun[tahun_range[puncak_idx]],
+        },
+        "klaster_terbanyak": {
+            "nama": klaster_utama["klaster"],
+            "total": klaster_utama["total"],
+            "persen": klaster_utama["persen_dari_total"],
+        }
+        if klaster_utama
+        else None,
         "opd_tertinggi": {
-            # tetap disediakan untuk kompatibilitas — nama OPD dgn volume terbesar
-            "nama": opd_tertinggi_volume_nama,
-            "total_5_tahun": opd_tertinggi_volume_total,
+            "nama": opd_terurut_volume[0][0],
+            "total_5_tahun": opd_terurut_volume[0][1],
         },
-        "opd_tertinggi_persen": {
-            "nama": opd_tertinggi_persen_nama,
-            "persen": (
-                persen_opd(opd_tertinggi_persen_nama)
-                if opd_tertinggi_persen_nama
-                else 0
-            ),
-        },
+        "top5_opd_persen_dari_total": round(
+            sum(t for _, t in opd_terurut_volume[:5]) * 100.0 / total_5_tahun, 1
+        )
+        if total_5_tahun
+        else 0,
     }
 
-    # --- 5. Lonjakan YoY terbesar (persen), dalam rentang tahun_range ---
+    # --- 7. Lonjakan YoY terbesar ---
     lonjakan = None
-    lonjakan_pct_max = None
-    for i in range(1, len(chart)):
-        tahun_sebelum = tahun_range[i - 1]
-        tahun_ini = tahun_range[i]
-        total_sebelum = sum(total_opd_tahun(opd, tahun_sebelum) for opd in per_opd_year)
-        total_ini = sum(total_opd_tahun(opd, tahun_ini) for opd in per_opd_year)
-
-        if total_sebelum <= 0:
+    pct_max = None
+    for i in range(1, len(tahun_range)):
+        sebelum, ini = total_per_tahun[tahun_range[i - 1]], total_per_tahun[tahun_range[i]]
+        if sebelum <= 0:
             continue
-
-        pct = round(((total_ini - total_sebelum) / total_sebelum) * 100, 1)
-        if lonjakan_pct_max is None or pct > lonjakan_pct_max:
-            lonjakan_pct_max = pct
+        pct = round((ini - sebelum) / sebelum * 100, 1)
+        if pct_max is None or pct > pct_max:
+            pct_max = pct
             lonjakan = {
-                "dari_tahun": tahun_sebelum,
-                "ke_tahun": tahun_ini,
+                "dari_tahun": tahun_range[i - 1],
+                "ke_tahun": tahun_range[i],
                 "pct": pct,
             }
 
@@ -412,11 +427,11 @@ def dashboard_pensiun_bup(
         "kpi": kpi,
         "lonjakan": lonjakan,
         "filter_status": status,
-        "chart": chart,
-        "chart_series_labels": chart_series_labels,
-        "year_tiles": year_tiles,
-        "opd_breakdown": opd_breakdown,
-        "cabang_breakdown": cabang_breakdown,
+        "chart_tren": chart_tren,
         "opd_top_volume": opd_top_volume,
-        "opd_top_persen": opd_top_persen,
+        "opd_beban": opd_beban,
+        "total_asn_provinsi": total_asn_provinsi,
+        "klaster_heatmap": klaster_heatmap,
+        "agenda_bulanan": agenda_bulanan,
+        "cabang_breakdown": cabang_breakdown,
     }

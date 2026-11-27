@@ -2,6 +2,7 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
+from groq import RateLimitError
 from pydantic import BaseModel, Field
 
 from rag.pipeline import answer
@@ -29,6 +30,12 @@ class ChatResponse(BaseModel):
 def chat(req: ChatRequest):
     try:
         result = answer(req.message, [m.model_dump() for m in req.history])
+    except RateLimitError:
+        log.warning("chat: kuota Groq habis")
+        raise HTTPException(
+            status_code=429,
+            detail="Layanan AI sedang sibuk. Tunggu sebentar lalu kirim ulang pertanyaan Anda.",
+        )
     except Exception:
         log.exception("chat gagal")
         raise HTTPException(

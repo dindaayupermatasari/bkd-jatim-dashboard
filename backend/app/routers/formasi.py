@@ -1,3 +1,11 @@
+"""
+app/routers/formasi.py
+Endpoint untuk fitur "Simulator Alokasi Formasi".
+Daftarkan di main.py:
+    from app.routers import formasi
+    app.include_router(formasi.router)
+"""
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -43,8 +51,16 @@ def formasi_bandingkan(kuota: int = Query(1000, ge=50, le=100000), db: Session =
 class SensitivitasRequest(BaseModel):
     algoritma: str
     kuota_list: list[int] = Field(min_length=1, max_length=10)
+    # parameter opsional (dipakai kalau algoritma = ga / sa)
+    populasi: int | None = Field(None, ge=10, le=300)
+    generasi: int | None = Field(None, ge=10, le=500)
+    mutasi: float | None = Field(None, ge=0, le=100)
+    suhu_awal: float | None = Field(None, ge=1, le=10000)
+    laju_pendinginan: float | None = Field(None, gt=0.5, lt=1)
+    iterasi: int | None = Field(None, ge=10, le=1000)
 
 
 @router.post("/api/formasi/sensitivitas")
 def formasi_sensitivitas(body: SensitivitasRequest, db: Session = Depends(get_db)):
-    return formasi_service.jalankan_sensitivitas(db, body.algoritma, body.kuota_list)
+    parameter = body.model_dump(exclude={"algoritma", "kuota_list"}, exclude_none=True)
+    return formasi_service.jalankan_sensitivitas(db, body.algoritma, body.kuota_list, parameter)

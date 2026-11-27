@@ -3,22 +3,30 @@ formasi_service.py
 Logic "Simulator Alokasi Formasi" SIAP-ASN.
 
 MODEL
-- Variabel   : alokasi_i = jumlah formasi untuk OPD ke-i
-- Objective  : maximize sum_i( bobot_i * sqrt(alokasi_i) ),  bobot_i = (100 - skor_i) / 100
-- Constraint : sum_i(alokasi_i) <= kuota ;  0 <= alokasi_i <= kekurangan_abk_i
+- Variabel   : a_i = jumlah formasi untuk OPD ke-i
+- Objective  : maximize  sum_i  w_i * k_i * sqrt(a_i / k_i)
+               = sum_i  w_i * sqrt(k_i) * sqrt(a_i)
+    w_i = (100 - skor_risiko_i) / 100     (makin berisiko, makin besar)
+    k_i = kekurangan ABK OPD ke-i
+  Artinya: manfaat dihitung dari PROPORSI kekurangan yang terpenuhi
+  (a_i / k_i), dikali bobot risiko dan skala kebutuhan. Akar (sqrt) membuat
+  formasi pertama lebih bernilai daripada formasi berikutnya (diminishing
+  returns), sehingga alokasi menyebar, tidak numpuk di 1 OPD.
+- Constraint : sum_i a_i <= kuota ;  0 <= a_i <= k_i
 
 CATATAN TEORI (untuk sidang)
-Objective = jumlah fungsi cekung terpisah + constraint linear. Untuk kelas
-masalah ini, greedy per-unit dengan marginal gain EKSAK
-bobot * (sqrt(a+1) - sqrt(a)) menghasilkan solusi integer yang optimal.
-Jadi Greedy = pembanding optimal; GA & SA dipakai sebagai metaheuristik
-pembanding, dan diharapkan mendekati (bukan melampaui) Greedy.
+Objective = jumlah fungsi cekung terpisah + constraint linear. Greedy
+per-unit dengan marginal gain EKSAK  koef_i * (sqrt(a+1) - sqrt(a))
+menghasilkan solusi integer yang OPTIMAL. Jadi Greedy = acuan optimal.
+GA dan SA mencari TANPA bantuan greedy (lihat _perbaiki), dipakai sebagai
+pembanding metaheuristik: diharapkan mendekati, bukan melampaui, Greedy.
 """
 
 import heapq
 import logging
 import math
 import random
+import re
 import time
 
 import numpy as np
@@ -34,16 +42,38 @@ KUOTA_MIN = 50
 # ---------------------------------------------------------------------
 # 1. Data
 # ---------------------------------------------------------------------
+def _norm(nama: str) -> str:
+    """Samakan format nama OPD antar sumber (kunci pencocokan saja):
+    hapus koma, rapikan spasi, UPPERCASE."""
+    return re.sub(r"\s+", " ", nama.replace(",", " ")).upper().strip()
+
+
+_CACHE_TTL_DETIK = 300
+_cache: dict = {"waktu": 0.0, "data": None}
+
+
 def _ambil_data_gabungan(db: Session) -> list[dict]:
-    """Skor risiko (opd_service) + kekurangan ABK (abk_per_opd).
-    Dipanggil SEKALI per request lalu dioper ke semua algoritma."""
+    """Data gabungan dengan cache 5 menit. Query skor risiko (compute_perbandingan_opd)
+    paling berat dan hasilnya sama untuk semua request, jadi tidak perlu diulang tiap klik.
+    Konsekuensi: kalau data di database berubah, tampilan baru ikut berubah maksimal 5 menit kemudian."""
+    sekarang = time.time()
+    if _cache["data"] is not None and sekarang - _cache["waktu"] < _CACHE_TTL_DETIK:
+        return _cache["data"]
+    data = _query_data_gabungan(db)
+    if data:
+        _cache["data"], _cache["waktu"] = data, sekarang
+    return data
+
+
+def _query_data_gabungan(db: Session) -> list[dict]:
+    """Skor risiko (opd_service) + kekurangan ABK (abk_per_opd)."""
     skor_list = compute_perbandingan_opd(db)
     rows = db.execute(text("SELECT opd, kekurangan FROM abk_per_opd")).mappings().all()
-    abk_map = {r["opd"].upper().strip(): int(r["kekurangan"]) for r in rows}
+    abk_map = {_norm(r["opd"]): int(r["kekurangan"]) for r in rows}
 
     hasil, tidak_ketemu = [], []
     for s in skor_list:
-        kekurangan = abk_map.get(s["nama"].upper().strip())
+        kekurangan = abk_map.get(_norm(s["nama"]))
         if kekurangan is None:
             tidak_ketemu.append(s["nama"])
             continue
@@ -62,108 +92,149 @@ def _bobot_risiko(skor: float) -> float:
     return (100 - skor) / 100
 
 
-def _nilai_alokasi(data: list[dict], alokasi: np.ndarray) -> float:
-    return float(sum(_bobot_risiko(d["skor_risiko"]) * math.sqrt(a) for d, a in zip(data, alokasi)))
+def _buat_model(data: list[dict]) -> dict:
+    """Siapkan array numpy sekali saja supaya perhitungan cepat."""
+    k = np.array([d["kekurangan_abk"] for d in data], dtype=float)
+    w = np.array([_bobot_risiko(d["skor_risiko"]) for d in data])
+    kritis = np.array([_kategori(d["skor_risiko"]) == "Kritis" for d in data])
+    return {"data": data, "k": k, "w": w, "koef": w * np.sqrt(k), "kritis": kritis}
+
+
+def _nilai(m: dict, a: np.ndarray) -> float:
+    """Nilai objective = sum koef_i * sqrt(a_i)."""
+    return float(np.dot(m["koef"], np.sqrt(a)))
 
 
 def _skor(nilai: float, acuan: float) -> float:
-    """Skala 'Skor Optimasi': 100 = setara nilai Greedy."""
+    """Skala 'Skor Optimasi': 100 = sebaik Greedy (acuan optimal)."""
     return round(nilai / acuan * 100, 1) if acuan > 0 else 0.0
 
 
 # ---------------------------------------------------------------------
-# 2. Greedy per-unit (juga dipakai GA/SA untuk mengisi sisa kuota)
+# 2. Greedy per-unit (optimal untuk model ini)
 # ---------------------------------------------------------------------
-def _greedy_alokasikan(data: list[dict], kuota: int, alokasi_awal: np.ndarray | None = None) -> np.ndarray:
-    n = len(data)
-    alokasi = alokasi_awal.copy() if alokasi_awal is not None else np.zeros(n)
-    kekurangan = np.array([d["kekurangan_abk"] for d in data], dtype=float)
-    bobot = np.array([_bobot_risiko(d["skor_risiko"]) for d in data])
-
-    sisa = int(kuota - alokasi.sum())
-    if sisa <= 0:
-        return alokasi
+def _greedy(m: dict, kuota: int) -> np.ndarray:
+    k, koef = m["k"], m["koef"]
+    n = len(k)
+    a = np.zeros(n)
 
     def gain(i: int) -> float:
-        if alokasi[i] >= kekurangan[i]:
+        if a[i] >= k[i]:
             return -1.0
         # selisih EKSAK nilai bila alokasi naik dari a ke a+1
-        return bobot[i] * (math.sqrt(alokasi[i] + 1) - math.sqrt(alokasi[i]))
+        return koef[i] * (math.sqrt(a[i] + 1) - math.sqrt(a[i]))
 
-    heap = [(-gain(i), i) for i in range(n) if gain(i) > 0]
+    heap = []
+    for i in range(n):
+        g = gain(i)
+        if g > 0:
+            heap.append((-g, i))
     heapq.heapify(heap)
 
-    for _ in range(sisa):
+    for _ in range(int(kuota)):
         if not heap:
             break
         _, i = heapq.heappop(heap)
-        alokasi[i] += 1
+        a[i] += 1
         g = gain(i)
         if g > 0:
             heapq.heappush(heap, (-g, i))
-    return alokasi
-
-
-def _perbaiki(mentah: np.ndarray, data: list[dict], kuota: int) -> np.ndarray:
-    """Clip ke batas, skala turun bila melebihi kuota, bulatkan,
-    lalu isi sisa kuota dengan greedy."""
-    kekurangan = np.array([d["kekurangan_abk"] for d in data], dtype=float)
-    a = np.clip(mentah, 0, kekurangan)
-    total = a.sum()
-    if total > kuota:
-        a = a * (kuota / total)
-    a = np.clip(np.floor(a), 0, kekurangan)
-    return _greedy_alokasikan(data, kuota, alokasi_awal=a)
-
-
-def _vektor_acak(data: list[dict], kuota: int) -> np.ndarray:
-    proporsi = np.random.dirichlet(np.ones(len(data)))
-    return _perbaiki(proporsi * kuota, data, kuota)
+    return a
 
 
 # ---------------------------------------------------------------------
-# 3. Susun hasil
+# 3. Perbaikan kandidat GA/SA (TANPA greedy, supaya GA/SA benar-benar mencari)
 # ---------------------------------------------------------------------
-def _hitung_pengurangan_risiko(data: list[dict], alokasi: np.ndarray) -> float:
-    """Angka bacaan: pemenuhan kekurangan tertimbang risiko (BUKAN yang dioptimasi)."""
-    potensi = sum(_bobot_risiko(d["skor_risiko"]) * d["kekurangan_abk"] for d in data)
-    tercapai = sum(_bobot_risiko(d["skor_risiko"]) * a for d, a in zip(data, alokasi))
-    return round(tercapai / potensi * 100, 1) if potensi > 0 else 0.0
+def _perbaiki(m: dict, mentah: np.ndarray, kuota: int) -> np.ndarray:
+    """
+    Ubah vektor mentah jadi alokasi valid:
+      1. clip ke [0, kekurangan]
+      2. skala naik/turun sampai total = kuota (tetap <= kekurangan tiap OPD)
+      3. bulatkan ke bawah, sisa dibagi ke OPD dengan pecahan terbesar
+    Tidak ada langkah greedy di sini.
+    """
+    k = m["k"]
+    target = min(float(kuota), float(k.sum()))
+    a = np.clip(mentah, 0, k)
+    for _ in range(40):
+        total = a.sum()
+        if abs(total - target) < 0.5:
+            break
+        if total <= 1e-9:
+            a = k * (target / k.sum())
+            break
+        a = np.minimum(a * (target / total), k)
+
+    bawah = np.floor(a)
+    sisa = int(round(target - bawah.sum()))
+    for _ in range(5):
+        if sisa <= 0:
+            break
+        for i in np.argsort(-(a - bawah)):
+            if sisa <= 0:
+                break
+            if bawah[i] < k[i]:
+                bawah[i] += 1
+                sisa -= 1
+    return bawah
 
 
-def _baseline_merata(data: list[dict], kuota: int) -> float:
-    total = sum(d["kekurangan_abk"] for d in data)
-    if total == 0:
-        return 0.0
-    a = np.array([min(d["kekurangan_abk"], round(d["kekurangan_abk"] / total * kuota)) for d in data], dtype=float)
-    return _hitung_pengurangan_risiko(data, a)
+def _vektor_acak(m: dict, kuota: int) -> np.ndarray:
+    proporsi = np.random.dirichlet(np.ones(len(m["k"])))
+    return _perbaiki(m, proporsi * kuota, kuota)
 
 
-def _bentuk_hasil(data, alokasi, kuota, algoritma, t0, konvergen, kurva, nilai_acuan) -> dict:
+# ---------------------------------------------------------------------
+# 4. Susun hasil
+# ---------------------------------------------------------------------
+def _kekurangan_terpenuhi(m: dict, a: np.ndarray) -> float:
+    """Angka bacaan: persen kekurangan yang terpenuhi, tertimbang risiko.
+    BUKAN yang dioptimasi (yang dioptimasi: _nilai)."""
+    potensi = float(np.dot(m["w"], m["k"]))
+    return round(float(np.dot(m["w"], a)) / potensi * 100, 1) if potensi > 0 else 0.0
+
+
+def _porsi_kritis(m: dict, a: np.ndarray) -> float:
+    total = float(a.sum())
+    return round(float(a[m["kritis"]].sum()) / total * 100, 1) if total > 0 else 0.0
+
+
+def _alokasi_merata(m: dict, kuota: int) -> np.ndarray:
+    """Pembanding: kuota dibagi proporsional ke kekurangan, tanpa risiko."""
+    k = m["k"]
+    return np.minimum(k, np.round(k / k.sum() * kuota))
+
+
+def _bentuk_hasil(m, a, kuota, algoritma, t0, konvergen, kurva, acuan) -> dict:
     daftar = []
-    for i, (d, a) in enumerate(zip(data, alokasi)):
-        a_int, k = int(a), d["kekurangan_abk"]
+    for i, (d, x) in enumerate(zip(m["data"], a)):
+        x_int, kk = int(x), d["kekurangan_abk"]
         daftar.append({
             "id": i + 1,
             "nama": d["nama"],
             "skor_risiko": round(d["skor_risiko"], 1),
             "kategori": _kategori(d["skor_risiko"]),
-            "kekurangan_abk": k,
-            "alokasi": a_int,
-            "sisa_kekurangan": k - a_int,
-            "persen_terpenuhi": round(a_int / k * 100, 1) if k > 0 else 100.0,
+            "kekurangan_abk": kk,
+            "alokasi": x_int,
+            "sisa_kekurangan": kk - x_int,
+            "persen_terpenuhi": round(x_int / kk * 100, 1) if kk > 0 else 100.0,
         })
+    merata = _alokasi_merata(m, kuota)
     return {
         "algoritma": algoritma,
         "kuota": kuota,
-        "formasi_terpakai": int(alokasi.sum()),
-        "pengurangan_risiko_persen": _hitung_pengurangan_risiko(data, alokasi),
-        "nilai_objektif": _skor(_nilai_alokasi(data, alokasi), nilai_acuan),
+        "formasi_terpakai": int(a.sum()),
+        "pengurangan_risiko_persen": _kekurangan_terpenuhi(m, a),
+        "porsi_kritis_persen": _porsi_kritis(m, a),
+        "nilai_objektif": _skor(_nilai(m, a), acuan),
         "waktu_eksekusi_detik": round(time.time() - t0, 2),
         "konvergen_iterasi": konvergen,
         "kurva_konvergensi": kurva,
         "alokasi": daftar,
-        "baseline_merata": {"pengurangan_risiko_persen": _baseline_merata(data, kuota)},
+        "baseline_merata": {
+            "pengurangan_risiko_persen": _kekurangan_terpenuhi(m, merata),
+            "porsi_kritis_persen": _porsi_kritis(m, merata),
+        },
     }
 
 
@@ -173,106 +244,134 @@ def _konvergen(kurva: list[float], default: int) -> int:
 
 
 # ---------------------------------------------------------------------
-# 4. Tiga algoritma (parameter `data` opsional: kalau sudah diambil di
-#    luar, dioper supaya DB tidak di-query ulang)
+# 5. Tiga algoritma (`data` opsional: kalau sudah diambil di luar,
+#    dioper supaya DB tidak di-query ulang)
 # ---------------------------------------------------------------------
 def jalankan_greedy(db: Session, kuota: int, data: list[dict] | None = None) -> dict:
     kuota = max(KUOTA_MIN, int(kuota))
     if data is None:
         data = _ambil_data_gabungan(db)
-    t0 = time.time()  # timer mulai SETELAH query DB, supaya adil antar algoritma
+    m = _buat_model(data)
+    t0 = time.time()  # timer mulai SETELAH query DB
 
-    alokasi = _greedy_alokasikan(data, kuota)
-    acuan = _nilai_alokasi(data, alokasi)
-    return _bentuk_hasil(data, alokasi, kuota, "greedy", t0, None, [], acuan)
+    a = _greedy(m, kuota)
+    return _bentuk_hasil(m, a, kuota, "greedy", t0, None, [], _nilai(m, a))
 
 
 def jalankan_ga(db: Session, kuota: int, populasi: int = 100, generasi: int = 200,
                 mutasi_persen: float = 10, data: list[dict] | None = None) -> dict:
+    """
+    Genetic Algorithm:
+    - Individu  = vektor alokasi (diperbaiki lewat _perbaiki, selalu valid)
+    - Fitness   = _nilai (objective yang sama dengan Greedy)
+    - Seleksi   = turnamen 2 individu
+    - Crossover = blend (rata-rata tertimbang) 2 induk
+    - Mutasi    = tiap OPD punya peluang `mutasi_persen`% diberi noise acak
+    - Elitisme  = individu terbaik selalu lolos ke generasi berikutnya
+    """
     kuota = max(KUOTA_MIN, int(kuota))
     if data is None:
         data = _ambil_data_gabungan(db)
+    m = _buat_model(data)
     t0 = time.time()
     n = len(data)
-    mutasi_rate = mutasi_persen / 100
-    acuan = _nilai_alokasi(data, _greedy_alokasikan(data, kuota))
+    rate = mutasi_persen / 100
+    sigma = max(1.0, kuota / n * 0.5)
+    acuan = _nilai(m, _greedy(m, kuota))
 
-    pop = [_vektor_acak(data, kuota) for _ in range(populasi)]
-    terbaik, nilai_terbaik = None, -1.0
+    pop = [_vektor_acak(m, kuota) for _ in range(populasi)]
+    terbaik, nilai_terbaik = pop[0].copy(), -1.0
     kurva: list[float] = []
 
     for _ in range(generasi):
-        fit = np.array([_nilai_alokasi(data, ind) for ind in pop])
+        fit = np.array([_nilai(m, ind) for ind in pop])
         idx = int(np.argmax(fit))
         if fit[idx] > nilai_terbaik:
             nilai_terbaik, terbaik = float(fit[idx]), pop[idx].copy()
-        kurva.append(_skor(nilai_terbaik, acuan))  # best-so-far -> kurva monoton
+        kurva.append(_skor(nilai_terbaik, acuan))  # best-so-far -> kurva tidak pernah turun
 
-        # seleksi turnamen
         pilihan = []
         for _ in range(populasi):
             i, j = random.sample(range(populasi), 2)
             pilihan.append(pop[i] if fit[i] > fit[j] else pop[j])
 
-        # crossover blend + mutasi
-        pop_baru = []
-        for k in range(0, populasi, 2):
-            p1, p2 = pilihan[k], pilihan[(k + 1) % populasi]
+        pop_baru = [terbaik.copy()]  # elitisme
+        k = 0
+        while len(pop_baru) < populasi:
+            p1, p2 = pilihan[k % populasi], pilihan[(k + 1) % populasi]
+            k += 2
             alpha = random.random()
             for anak in (alpha * p1 + (1 - alpha) * p2, alpha * p2 + (1 - alpha) * p1):
-                if random.random() < mutasi_rate:
-                    anak = anak + np.random.normal(0, kuota * 0.02, size=n)
-                pop_baru.append(_perbaiki(anak, data, kuota))
+                if len(pop_baru) >= populasi:
+                    break
+                mask = np.random.random(n) < rate
+                anak = anak + mask * np.random.normal(0, sigma, size=n)
+                pop_baru.append(_perbaiki(m, anak, kuota))
+        pop = pop_baru
 
-        pop = [terbaik.copy()] + pop_baru[: populasi - 1]  # elitisme
-
-    fit = np.array([_nilai_alokasi(data, ind) for ind in pop])
+    fit = np.array([_nilai(m, ind) for ind in pop])
     idx = int(np.argmax(fit))
     if fit[idx] > nilai_terbaik:
         terbaik = pop[idx].copy()
 
-    return _bentuk_hasil(data, terbaik, kuota, "ga", t0, _konvergen(kurva, generasi), kurva, acuan)
+    return _bentuk_hasil(m, terbaik, kuota, "ga", t0, _konvergen(kurva, generasi), kurva, acuan)
 
 
 def jalankan_sa(db: Session, kuota: int, suhu_awal: float = 1000, laju_pendinginan: float = 0.95,
                 iterasi: int = 250, data: list[dict] | None = None) -> dict:
     """
-    Suhu dinormalisasi: T = suhu_awal / 1000, dan selisih nilai dihitung dalam
-    poin Skor Optimasi (0-100). Jadi suhu_awal=1000 berarti kemunduran 1 poin
-    diterima dengan peluang e^-1 di awal proses.
+    Simulated Annealing:
+    - Mulai dari 1 alokasi acak yang valid.
+    - 1 iterasi = n usulan perubahan. Tiap usulan: pindahkan sejumlah formasi
+      dari 1 OPD ke OPD lain (total tetap = kuota, tetap valid).
+    - Usulan yang lebih baik selalu diterima; yang lebih buruk diterima dengan
+      peluang exp(delta / suhu). Selisih (delta) dihitung dalam poin Skor
+      Optimasi (0-100). Suhu = suhu_awal / 1000, turun tiap iterasi.
+    - Ukuran perpindahan mengecil seiring suhu turun.
     """
     kuota = max(KUOTA_MIN, int(kuota))
     if data is None:
         data = _ambil_data_gabungan(db)
+    m = _buat_model(data)
     t0 = time.time()
     n = len(data)
-    acuan = _nilai_alokasi(data, _greedy_alokasikan(data, kuota))
+    k, koef = m["k"], m["koef"]
+    acuan = _nilai(m, _greedy(m, kuota))
 
-    alokasi = _vektor_acak(data, kuota)
-    nilai = _nilai_alokasi(data, alokasi)
-    terbaik, nilai_terbaik = alokasi.copy(), nilai
+    a = _vektor_acak(m, kuota)
+    nilai = _nilai(m, a)
+    terbaik, nilai_terbaik = a.copy(), nilai
 
-    suhu = suhu_awal / 1000
+    suhu0 = max(suhu_awal / 1000, 1e-9)
+    suhu = suhu0
+    step0 = max(1.0, kuota / n * 0.5)
     kurva: list[float] = []
 
     for _ in range(iterasi):
-        kandidat = _perbaiki(alokasi + np.random.normal(0, kuota * 0.03, size=n), data, kuota)
-        nilai_k = _nilai_alokasi(data, kandidat)
-        delta = (nilai_k - nilai) / acuan * 100 if acuan > 0 else 0.0  # dalam poin skor
-
-        if delta > 0 or random.random() < math.exp(delta / max(suhu, 1e-9)):
-            alokasi, nilai = kandidat, nilai_k
-            if nilai > nilai_terbaik:
-                terbaik, nilai_terbaik = alokasi.copy(), nilai
-
+        step = max(1, int(round(step0 * suhu / suhu0)))
+        for _ in range(n):
+            i, j = random.sample(range(n), 2)
+            batas = min(a[i], k[j] - a[j])
+            if batas < 1:
+                continue
+            jumlah = min(random.randint(1, step), int(batas))
+            d_nilai = (koef[i] * (math.sqrt(a[i] - jumlah) - math.sqrt(a[i]))
+                       + koef[j] * (math.sqrt(a[j] + jumlah) - math.sqrt(a[j])))
+            delta = d_nilai / acuan * 100 if acuan > 0 else 0.0
+            if delta > 0 or random.random() < math.exp(delta / max(suhu, 1e-9)):
+                a[i] -= jumlah
+                a[j] += jumlah
+                nilai += d_nilai
+                if nilai > nilai_terbaik:
+                    nilai_terbaik, terbaik = nilai, a.copy()
         suhu *= laju_pendinginan
         kurva.append(_skor(nilai_terbaik, acuan))
 
-    return _bentuk_hasil(data, terbaik, kuota, "sa", t0, _konvergen(kurva, iterasi), kurva, acuan)
+    return _bentuk_hasil(m, terbaik, kuota, "sa", t0, _konvergen(kurva, iterasi), kurva, acuan)
 
 
 # ---------------------------------------------------------------------
-# 5. Bandingkan & sensitivitas (data diambil SEKALI)
+# 6. Bandingkan & sensitivitas (data diambil SEKALI)
 # ---------------------------------------------------------------------
 def jalankan_bandingkan(db: Session, kuota: int) -> dict:
     data = _ambil_data_gabungan(db)
@@ -284,22 +383,37 @@ def jalankan_bandingkan(db: Session, kuota: int) -> dict:
 
 
 _RUNNER = {
-    "greedy": lambda db, k, d: jalankan_greedy(db, k, data=d),
-    "ga": lambda db, k, d: jalankan_ga(db, k, data=d),
-    "sa": lambda db, k, d: jalankan_sa(db, k, data=d),
+    "greedy": lambda db, kuota, d, p: jalankan_greedy(db, kuota, data=d),
+    "ga": lambda db, kuota, d, p: jalankan_ga(
+        db, kuota, populasi=int(p.get("populasi", 100)), generasi=int(p.get("generasi", 200)),
+        mutasi_persen=float(p.get("mutasi", 10)), data=d),
+    "sa": lambda db, kuota, d, p: jalankan_sa(
+        db, kuota, suhu_awal=float(p.get("suhu_awal", 1000)),
+        laju_pendinginan=float(p.get("laju_pendinginan", 0.95)),
+        iterasi=int(p.get("iterasi", 250)), data=d),
 }
 
 
-def jalankan_sensitivitas(db: Session, algoritma: str, kuota_list: list[int]) -> dict:
+def jalankan_sensitivitas(db: Session, algoritma: str, kuota_list: list[int],
+                          parameter: dict | None = None) -> dict:
+    """
+    Jalankan 1 algoritma di beberapa kuota. `parameter` = parameter GA/SA dari UI
+    (kosong -> default). Seed dikunci supaya grafik GA/SA stabil kalau diklik ulang;
+    tetap ada "kebetulan" antar kuota, jadi frontend memberi catatan untuk GA/SA.
+    """
     runner = _RUNNER.get(algoritma)
     if runner is None:
         raise ValueError(f"Algoritma tidak dikenal: {algoritma}")
+    parameter = parameter or {}
+    kuota_list = [max(KUOTA_MIN, min(int(k), 200000)) for k in kuota_list]
 
+    random.seed(42)
+    np.random.seed(42)
     data = _ambil_data_gabungan(db)
-    hasil_list = [runner(db, k, data) for k in kuota_list]
+    hasil_list = [runner(db, kuota, data, parameter) for kuota in kuota_list]
 
-    titik = [{"kuota": k, "pengurangan_risiko_persen": h["pengurangan_risiko_persen"]}
-             for k, h in zip(kuota_list, hasil_list)]
+    titik = [{"kuota": kuota, "pengurangan_risiko_persen": h["pengurangan_risiko_persen"]}
+             for kuota, h in zip(kuota_list, hasil_list)]
 
     perubahan = []
     if len(hasil_list) > 2:  # titik ke-2 -> ke-3, sesuai tampilan frontend
